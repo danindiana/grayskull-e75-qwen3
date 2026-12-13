@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="diagrams/logo.png" alt="grayskull-e75-qwen3 — Native ttnn Qwen3-4B Inference on Tenstorrent Grayskull e75" width="100%" />
+</p>
+
 # `grayskull-e75-qwen3` — Native `ttnn` Qwen3 Inference Engine for Tenstorrent Grayskull `e75`
 
 [![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](VERSION)
