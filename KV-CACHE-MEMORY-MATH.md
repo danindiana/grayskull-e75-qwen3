@@ -56,15 +56,16 @@ Empirically on `e75` (`8.00 GiB` physical DRAM), reserving `~1.0–1.5 GiB` for 
 
 | Batch Size $B$ | Context $S_{\max}$ | KV Cache (`bf16`) | Weights + KV | Remaining Headroom (of `8.00 GiB`) | Status on `e75` |
 |---:|---:|---:|---:|---:|---|
-| `1` | `1,024` *(v0.1.0 default)* | `0.14 GiB` | `4.13 GiB` | `3.87 GiB` | Verified (`v0.1.0`) |
-| `1` | **`4,096`** | `0.56 GiB` | `4.54 GiB` | `3.46 GiB` | Comfortable (needs chunked prefill) |
-| `1` | **`8,192`** | `1.13 GiB` | `5.11 GiB` | `2.89 GiB` | Comfortable (needs chunked prefill) |
-| `1` | **`16,384`** | `2.25 GiB` | `6.23 GiB` | `1.77 GiB` | Feasible (needs chunked prefill) |
-| `1` | `32,768` | `4.50 GiB` | `8.48 GiB` | `-0.48 GiB` | Exceeds `8 GiB` in `bfp8` *(fits only in `bfp4_mlp`: `7.23 GiB`)* |
-| `4` | **`4,096`** | `2.25 GiB` | `6.23 GiB` | `1.77 GiB` | Feasible (needs chunked prefill) |
-| `8` | **`2,048`** | `2.25 GiB` | `6.23 GiB` | `1.77 GiB` | Feasible (needs chunked prefill) |
-| `16` | **`1,024`** | `2.25 GiB` | `6.23 GiB` | `1.77 GiB` | Feasible |
-| `32` | `512` *(v0.1.0 batched)* | `2.25 GiB` | `6.24 GiB` | `1.76 GiB` | Verified (`v0.1.0`, `111.3 tok/s`) |
+| `1` | `1,024` *(v0.1.0 default)* | `0.14 GiB` | `4.13 GiB` | `3.87 GiB` | **Verified** (`4.18 GB` measured) |
+| `1` | **`4,096`** | `0.56 GiB` | `4.54 GiB` | `3.46 GiB` | **Verified** (`4.60 GB`, `967.7 tok/s`, `3/3` NIAH) |
+| `1` | **`8,192`** *(server default)* | `1.13 GiB` | `5.11 GiB` | `2.89 GiB` | **Verified** (`5.16 GB`, `843.9 tok/s`, `3/3` NIAH) |
+| `1` | **`16,384`** | `2.25 GiB` | `6.23 GiB` | `1.77 GiB` | **Verified** (`6.29 GB`, `666.5 tok/s`, `3/3` NIAH) |
+| `1` | **`32,768`** | `4.50 GiB` | `4.61 GiB` `e75` + `3.94 GiB` Host | `3.39 GiB` `e75` | **Verified via `host_ram`** (`341 tok/s`, `3/3` NIAH) |
+| `1` | **`40,960`** *(Qwen3 native max)* | `5.63 GiB` | `4.61 GiB` `e75` + `5.06 GiB` Host | `3.39 GiB` `e75` | **Verified via `host_ram`** (`307 tok/s`, `40K` NIAH PASS) |
+| `4` | **`4,096`** | `2.25 GiB` | `6.23 GiB` | `1.77 GiB` | **Verified** (`6.38 GB`, `953.6` prefill / `2.80` agg decode, `4/4` NIAH) |
+| `8` | **`2,048`** | `2.25 GiB` | `6.23 GiB` | `1.77 GiB` | Supported (`max_safe_ctx_e75 = 2,048`) |
+| `16` | **`1,024`** | `2.25 GiB` | `6.23 GiB` | `1.77 GiB` | Supported (`max_safe_ctx_e75 = 1,024`) |
+| `32` | `512` *(v0.1.0 batched)* | `2.25 GiB` | `6.24 GiB` | `1.76 GiB` | **Verified** (`6.24 GB`, `111.31 tok/s`) |
 
 ### 3.2 `qwen3:0.6b` (`bfp8`, `0.55 GiB` weights, `112 KiB/tok`)
 
@@ -127,3 +128,20 @@ Example outputs:
 - `max_safe_ctx_e75(3.98, 144.0, B=8)` → **`2,048`**
 - `max_safe_ctx_e75(4.66,  56.0, B=1)` → **`34,304`** (cleanly supports **`32,768`**)
 - `max_safe_ctx_e75(4.66,  56.0, B=8)` → **`4,096`**
+
+This exact function is implemented in [`paged_kv_offload.py`](paged_kv_offload.py) and invoked automatically when `--kv-offload auto` is selected.
+
+---
+
+## 6. Empirical Verification & Tiered Host-RAM ("System VRAM") Paged Offloading
+
+When `max_seq_len` exceeds `max_safe_ctx_e75(...)` (for `qwen3:4b-q4_K_M bfp8`, `> 18,176` tokens at `B=1`), `select_kv_strategy()` in [`paged_kv_offload.py`](paged_kv_offload.py) switches seamlessly from `on_device` to tiered `host_ram` offloading:
+
+1. **Flat On-Device DRAM Footprint (`4.61 GB / 8.00 GB`):** All `3.98 GiB` of `bfp8` weights remain **100% resident on `e75`**, alongside a fixed `4,096`-token hot `bf16` KV window (`0.56 GiB`) and a single-layer shared `128–160 MiB` prefill scratch buffer (reused sequentially across all 36 layers during layer-outer prefill).
+2. **Cold Paged KV Store in Host DDR5 RAM (`61.95 GB` available):** Every older `512`-token KV page (`72 MiB` across 36 layers for `qwen3:4b`) is stored in `HostColdPageStore` (`bf16`), costing `1.69 GB` at `16K` (`12K` cold), `3.94 GB` at `32K` (`28K` cold), and **`5.06 GB` at `40K`** (`36K` cold).
+3. **Why Host AVX-512 Cold Attention Beats PCIe Streaming by `5.97×`:**
+   - Reading `3.94 GB` of cold `bf16` KV pages (`28,672` tokens at `32K`) over `e75`'s **PCIe Gen3 ×4 link (`~3.2 GB/s` effective)** takes a physical floor of `3.94 GB / 3.2 GB/s ≈ 1.23 s` raw DMA plus `56 × 36 = 2,016` host→device tile uploads (`11,360.5 ms/tok` measured!).
+   - Evaluating exact GQA cold-page attention directly in **Host DDR5 RAM (`~55–65 GB/s`, AMD Ryzen 7 7700 AVX-512 BF16)** and merging exact online-softmax statistics `(m_hot, l_hot, O_hot) ⊕ (m_cold, l_cold, O_cold)` on CPU (`PCC = 0.999986` vs FP32 monolithic) takes only **`1,903.4 ms/tok`** at `32K` (**`5.97×` faster**, zero PCIe KV traffic!).
+   - At `16K`, `host_ram` (`4K` hot + `12K` cold) is even **`2.58×` faster at decode** than `16K on_device` (`1,487 ms/tok` vs `3,836 ms/tok`) while freeing `1.68 GB` of `e75` DRAM.
+
+See [`LONG-CONTEXT-OFFLOAD.md`](LONG-CONTEXT-OFFLOAD.md) and [`results/e75_qwen3_long_context_benchmark.json`](results/e75_qwen3_long_context_benchmark.json) for complete empirical tables, diagrams, and live `16/16` Needle-in-a-Haystack verification.

@@ -84,7 +84,40 @@ Num of users must match!
 ```
 **Root Cause:** Because `Q` is in `TILE_LAYOUT` (`[1, num_q_heads, 32, head_dim]`), its tile-padded height is always `32`. `group_attn_matmul` requires `K_cache.shape[0] == 32`.
 
-**Fix:** `Qwen3E75Engine` automatically allocates `max_batch_size=1` (dedicated `B=1` matmul path saving 31× KV DRAM) or `max_batch_size=32` (batched `group_attn_matmul` path serving any `B ∈ [1, 32]`).
+**Fix:** `Qwen3E75Engine` supports arbitrary `max_batch_size ∈ [1, 32]` (allocating exact `B` slots for `B=4 ctx=4K`, `B=8 ctx=2K`, `B=16 ctx=1K`, `B=32 ctx=512`), padding `Q` to 32 only inside `group_attn_matmul` when `B > 1` and using dedicated paged/matmul attention when `B = 1`.
+
+### 3.4 `ttnn.slice` Full-Shape Zero-Copy Aliasing Corruption (CRITICAL `v0.55.0` Pitfall)
+**Symptom:** After processing a prompt whose length makes the final KV tail chunk exactly full (`tail_pad == 256`), every subsequent prompt on the same engine emits permanent garbage tokens (e.g., `!!!!!` or unrelated text) without throwing an error.
+
+**Root Cause:** In `tt-metal v0.55.0`, calling `ttnn.slice(tensor, starts=(0,0,0,0), ends=tensor.shape)` when `ends` equals the full tensor shape returns a **zero-copy alias** pointing to the exact same DRAM buffer rather than allocating a new tensor. Calling `.deallocate(True)` on the slice return value frees the persistent KV cache buffer in-place!
+
+**Fix (Implemented in `qwen3_e75_ttnn.py`):** Every persistent-cache slice passes through `_safe_slice()`, which detects full-shape slices and returns `(tensor, owns_buffer=False)` so persistent DRAM buffers are never deallocated.
+
+### 3.5 `ttnn.fill_cache` Core-Count Limit (`<= 352` Tokens)
+**Symptom:**
+```text
+TT_FATAL @ update_cache_op.cpp:57: num_blocks <= num_cores
+```
+**Root Cause:** Interleaved `ttnn.fill_cache` maps one core per `(kv_head, 32-token tile)`, asserting `n_kv * (S_pad / 32) <= 88` on Grayskull `e75`. For Qwen3 (`n_kv = 8`), this hard-caps single-shot `fill_cache` at `S_pad <= 352` tokens.
+
+**Fix (Implemented in `qwen3_e75_ttnn.py`):** Chunked prefill (`C = 256`) writes KV blocks via `ttnn.experimental.paged_fill_cache` into `[num_blocks, n_kv, 256, 128]` paged KV blocks and executes causal attention via `ttnn.transformer.chunked_scaled_dot_product_attention`, scaling cleanly up to `40,960` tokens.
+
+### 3.6 `ttnn.max` / `ttnn.sum` Along `dim=0` (`1,060×` Slowdown)
+**Symptom:** Evaluating paged decode attention across multiple KV blocks by reducing `[num_blocks, n_q, 32, 256]` along `dim=0` (`ttnn.max(..., dim=0)` / `ttnn.sum(..., dim=0)`) takes `> 13,500 ms` per batch on Grayskull `v0.55.0`.
+
+**Root Cause:** Reducing along `dim=0` triggers a slow host/device transpose + `reduce_h` fallback path in `v0.55.0`.
+
+**Fix (Implemented in `qwen3_e75_ttnn.py`):** `_compute_kv_batch_stats_on_device()` concatenates up to `8` paged KV blocks (`2,048` tokens) along `dim=2` into `[1, n_kv, 2048, 128]` so softmax reductions occur purely along the fast width dimension (`dim=3`), cutting per-2,048-token batch time from `> 13,500 ms` to **`12.71 ms`** (`> 1,060×` speedup).
+
+### 3.7 `ttnn.div` Width-Broadcast Failure, SDPA `exp_approx_mode`, & Non-256 Tail Chunk Recompilation
+- **`ttnn.div` broadcast failure:** `ttnn.div(num_acc, l_acc)` fails with `BinaryOpType cannot be mapped to BcastOpMath` on `[1, 32, 32, 128] / [1, 32, 32, 1]`. Fixed via `ttnn.mul(num_acc, ttnn.reciprocal(l_acc))`.
+- **SDPA default approximation drift:** `SDPAProgramConfig` defaults to `exp_approx_mode=True` and `math_approx_mode=True`, dropping chunked prefill PCC by `~0.02–0.05`. Fixed by explicitly setting `exp_approx_mode=False` and `compute_kernel_config=self.attn_compute_cfg` (`math_approx_mode=False`).
+- **Final-chunk `32×32` SDPA slowdown/hang at `32K`:** Passing a short final chunk (`< 128` tokens) on a `32K` prompt triggers a separate `q_chunk_size=32, k_chunk_size=32` FlashAttention kernel. Fixed by padding the final chunk of any multi-chunk prompt (`num_chunks > 1`) to full `c_pad = 256` (masked causally with zero leakage), reusing the single cached `128×128` program on every chunk, plus adding a strict `ValueError` guard in `generate()` when `len(prompt_ids) >= self.max_seq_len`.
+
+### 3.8 Host CPU AVX-512 / MKL Thread Oversubscription (AMD Zen4)
+**Symptom:** Forcing `OMP_NUM_THREADS=16` or `MKL_ENABLE_INSTRUCTIONS=AVX512` makes small BF16 `torch.bmm` cold-KV attention calls `24×` slower (`7.4 s–50 s` vs `~310 ms`) on an 8-core / 16-thread AMD Ryzen 7 7700.
+
+**Fix:** Leave default physical-core threading (`8` threads) untouched when running `--cold-backend host_avx512`.
 
 ---
 
@@ -100,14 +133,19 @@ Or `Tensor layout must be Layout::TILE for bfloat8_b or bfloat4_b!`.
 | Configuration | Weights (GB) | KV Cache (GB) | Total (GB) | Headroom (GB) | Fits e75? |
 |---|---:|---:|---:|---:|---|
 | `qwen3:0.6b` (`bfp8`, `B=1, ctx=512`) | 0.59 | 0.05 | 0.65 | 7.35 | Yes |
-| `qwen3:4b-q4_K_M` (`bfp8`, `B=1, ctx=1024`) | 3.99 | 0.14 | **4.13** | **3.87** | **Yes** |
+| `qwen3:4b-q4_K_M` (`bfp8`, `B=1, ctx=1024`) | 3.99 | 0.14 | **4.18** | **3.82** | **Yes** |
+| `qwen3:4b-q4_K_M` (`bfp8`, `B=1, ctx=8192`) | 3.99 | 1.13 | **5.16** | **2.84** | **Yes** (server default) |
+| `qwen3:4b-q4_K_M` (`bfp8`, `B=1, ctx=16384`) | 3.99 | 2.25 | **6.29** | **1.71** | **Yes** (`on_device`) |
+| `qwen3:4b-q4_K_M` (`bfp8`, `B=1, ctx=32768`, `host_ram`) | 3.99 | 0.56 `e75` + 3.94 Host | **4.61** (`e75`) | **3.39** (`e75`) | **Yes** (`--kv-offload auto`) |
+| `qwen3:4b-q4_K_M` (`bfp8`, `B=1, ctx=40960`, `host_ram`) | 3.99 | 0.56 `e75` + 5.06 Host | **4.61** (`e75`) | **3.39** (`e75`) | **Yes** (`--kv-offload auto`) |
+| `qwen3:4b-q4_K_M` (`bfp8`, `B=4, ctx=4096`) | 3.99 | 2.25 | **6.38** | **1.62** | **Yes** (`on_device`) |
 | `qwen3:4b-q4_K_M` (`bfp8`, `B=32, ctx=512`) | 3.99 | 2.25 | **6.24** | **1.76** | **Yes** |
 | `qwen3:4b-q4_K_M` (`bfp4_mlp`, `B=32, ctx=512`) | 2.74 | 2.25 | **4.99** | **3.01** | **Yes** |
 | `qwen3:4b-q4_K_M` (`bfp4_mlp`, `B=32, ctx=1024`) | 2.74 | 4.50 | **7.24** | **0.76** | Tight |
 | `qwen3:4b-q4_K_M` (`bfp8`, `B=32, ctx=1024`) | 3.99 | 4.50 | 8.49 | -0.49 | **NO (OOM)** |
 
 ### Fixes
-- For long contexts (`ctx=1024..2048`), use `--batch-size 1` (KV cache is only 144–288 MB) or `--profile bfp4_mlp` (saves 1.25 GB of MLP weight DRAM).
+- For long contexts (`4K–16K`), use `--batch-size 1 --kv-offload auto` (or `--batch-size 4 --max-seq-len 4096`). For `32K–40K` contexts, `--kv-offload auto` (or `host_ram`) automatically offloads cold KV pages to Host DDR5 RAM while keeping `e75` DRAM flat at `4.61 GB`. See [`LONG-CONTEXT-OFFLOAD.md`](LONG-CONTEXT-OFFLOAD.md).
 - Keep the LM head chunked (`lm_head_chunks=4`, splitting 151,936 vocab into 4× 37,984 = 1,187 tiles) so output logits never exceed L1/DRAM scratch space.
 - All intermediate activation tensors inside `prefill()` and `decode_step()` are explicitly `.deallocate(True)`d immediately after use to prevent DRAM fragmentation across long runs.
 
@@ -152,9 +190,10 @@ tt-smi -r 1   # resets device 1 (e75) ONLY — leaves e150 untouched
 
 ---
 
-## 8. Port & Ollama Conflicts
+## 8. Port & Runtime Separation
 
-- Host Ollama listens on **`127.0.0.1:11434`**.
-- `e75_server.py` defaults to **`127.0.0.1:11435`** and explicitly refuses `--port 11434`.
-- If `11435` is in use, pass `--port 11436` or inspect existing sockets with `ss -tlnp | grep 11435`.
-- Local Ollama GGUF blobs under `/usr/share/ollama/.ollama/models/blobs/` are opened strictly read-only (`mmap.ACCESS_READ`), so `e75_server.py` and host Ollama can safely read the same model file simultaneously.
+- `e75_server.py` is a **standalone native `ttnn` server** (OpenAI `/v1/chat/completions` + optional Ollama `/api/chat`) — the Ollama daemon does **not** need to be running.
+- Host Ollama (if installed) listens on **`127.0.0.1:11434`**.
+- `e75_server.py` defaults to **`127.0.0.1:11435`** and explicitly refuses `--port 11434` (the companion `deepseek-r1-7b/` server defaults to **`127.0.0.1:11436`**).
+- If `11435` is in use, pass `--port 11437` or inspect existing sockets with `ss -tlnp | grep 11435`.
+- Local GGUF files (including Ollama blobs under `/usr/share/ollama/.ollama/models/blobs/` if used) are opened strictly read-only (`mmap.ACCESS_READ`), so `e75_server.py` can safely share disk weights without locking conflicts.

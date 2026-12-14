@@ -109,3 +109,60 @@ Evaluated on a 63-token CLAR Round 6 diagnostic prompt (`bind: address already i
   - `qwen3:4b-q4_K_M` (`bfp8`, **`B=32`**): **`37.0 W`** mean/peak, `55.9 °C` ASIC → **`0.332 J/tok`**, **`3.008 tok/s/W`** (**25× more energy-efficient** than `B=1` and ~40× lower J/tok than host CPU Ollama!).
   - `qwen3:0.6b` (`bfp8`, **`B=32`**): **`36.0–37.0 W`**, `55.4 °C` ASIC → **`0.172 J/tok`**, **`5.818 tok/s/W`**.
   - All runs remained **19 W below the 56 W TDP limit** and **~19 °C below the 75 °C thermal throttle threshold**.
+
+---
+
+## 5. Long-Context (`1K–40K`) Scaling, Tiered Host-RAM KV Offload & Live Needle-in-a-Haystack
+
+All long-context numbers below are verbatim empirical outputs captured on live Grayskull `e75` (`device_id=1`, `qwen3:4b-q4_K_M`, `bfp8`, `chunk_size=256`, `hot_window=4096`, `page_size=512`, `host_avx512`) and persisted in [`results/e75_qwen3_long_context_benchmark.json`](results/e75_qwen3_long_context_benchmark.json). See [`LONG-CONTEXT-OFFLOAD.md`](LONG-CONTEXT-OFFLOAD.md) for architectural details.
+
+![Long-Context Throughput and Backend Shootout](diagrams/long_context_scaling.png)
+
+![Long-Context Memory Footprint and Live NIAH Grid](diagrams/long_context_memory_and_niah.png)
+
+### 5.1 Mathematical Exactness & Parity Verification
+
+| Verification Check | Setup | Logits / Output PCC | Max Abs Err | Top-1 / Greedy Parity |
+|---|---|---:|---:|:---:|
+| CPU Chunked Causal (`C=256`) vs Monolithic FP32 | `S=1,050`, `32Q/8KV` | **`1.000000`** | `1.79e-6` | Exact |
+| CPU Hybrid BF16 Host-RAM (`3K` cold + `1K` hot) vs FP32 | `S=4,096`, `page=512` | **`0.999986`** | `5.56e-4` | Exact |
+| Live `e75` `qwen3:0.6b` Chunked vs PyTorch FP32 | `S=422` (NIAH `748291`) | `0.954190` | — | `Top-1 = True`, exact `748291` |
+| Live `e75` `qwen3:0.6b` `host_ram` vs `on_device` | `256` cold + `166` hot | **`0.999999`** | **`0.0`** | **`100%` match**, exact `748291` |
+| Live `e75` `qwen3:4b` Chunked vs PyTorch FP32 | `S=422` (NIAH `583920`) | `0.921195` | — | `Top-1 = True`, exact `583920` |
+| Live `e75` `qwen3:4b` `host_ram` vs `on_device` | `256` cold + `166` hot | **`0.999998`** | **`0.0`** | **`100%` match**, exact `583920` |
+
+### 5.2 Cold-KV Attention Backend Shootout (`host_avx512` vs `pcie_stream`)
+
+Evaluated on live `e75` (`qwen3:4b-q4_K_M`, `bfp8`, `hot_window=4096`, `page_size=512`):
+
+| Total Context | Cold Host-RAM Tokens | Cold KV Size | `host_avx512` Decode | `pcie_stream` Decode | Speedup | Logits PCC | Top-1 Agree |
+|---:|---:|---:|---:|---:|---:|---:|:---:|
+| `8,192` | `4,096` (`8` pages) | `0.56 GB` | **`1,280.3 ms/tok` (`0.78 tok/s`)** | `2,568.2 ms/tok` (`0.39 tok/s`) | **`2.01×`** | `0.996827` | **Yes** |
+| **`32,768`** | **`28,672` (`56` pages)** | **`3.94 GB`** | **`1,903.4 ms/tok` (`0.53 tok/s`)** | `11,360.5 ms/tok` (`0.09 tok/s`) | **`5.97×`** | **`0.996861`** | **Yes** |
+
+### 5.3 Context Scaling & Power Telemetry (`qwen3:4b-q4_K_M`, `bfp8`, `1K–40K` + `B=4 4K`)
+
+| Context (`S_max`) | KV Mode | Prefill Latency / Speed | Decode Latency / Speed | `e75` DRAM (of `8.0 GB`) | Host RAM KV | Power Mean / Peak (`tt-smi`) | ASIC Temp |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| `1,024` | `on_device` (`B=1`) | `953 ms` (**`1,049.0 tok/s`**) | `515 ms` (`1.94 tok/s`) | `4.18 GB` | `0.00 GB` | `38.6 W` / `46.0 W` | `58.1 °C` |
+| `2,048` | `on_device` (`B=1`) | `1,954 ms` (**`1,036.0 tok/s`**) | `635 ms` (`1.57 tok/s`) | `4.32 GB` | `0.00 GB` | `39.3 W` / `48.0 W` | `58.3 °C` |
+| `4,096` | `on_device` (`B=1`) | `4,208 ms` (**`967.7 tok/s`**) | `1,093 ms` (`0.92 tok/s`) | `4.60 GB` | `0.00 GB` | `39.8 W` / `49.0 W` | `58.7 °C` |
+| `8,192` | `on_device` (`B=1`) | `9,679 ms` (**`843.9 tok/s`**) | `2,006 ms` (`0.50 tok/s`) | `5.16 GB` | `0.00 GB` | `40.6 W` / `50.0 W` | `59.7 °C` |
+| `16,384` | `on_device` (`B=1`) | `24,547 ms` (**`666.5 tok/s`**) | `3,836 ms` (`0.26 tok/s`) | `6.29 GB` (`1.72 GB` free) | `0.00 GB` | `42.1 W` / `51.0 W` | `61.9 °C` |
+| **`16,384`** | **`host_ram` (`4K` hot + `12K` cold)** | `37,143 ms` (`440.5 tok/s`) | **`1,487 ms` (`0.67 tok/s` — `2.58×` faster!)** | **`4.61 GB`** (`3.39 GB` free) | `1.69 GB` | `44.3 W` / `52.0 W` | `63.5 °C` |
+| **`32,768`** | **`host_ram` (`4K` hot + `28K` cold)** | `96,028 ms` (`341.0 tok/s`) | **`1,898 ms` (`0.53 tok/s`)** | **`4.61 GB`** (`3.39 GB` free) | `3.94 GB` | `46.6 W` / `53.0 W` | `65.0 °C` |
+| **`40,960`** | **`host_ram` (`4K` hot + `36K` cold)** | `133,075 ms` (`306.9 tok/s`) | **`2,116 ms` (`0.47 tok/s`)** | **`4.61 GB`** (`3.39 GB` free) | `5.06 GB` | `48.8 W` / `56.0 W` | `68.0 °C` |
+| `4,096` (`B=4`) | `on_device` (batched) | `4,295 ms` (**`953.6 tok/s`**) | `1,428 ms/step` (**`2.80 agg tok/s`**) | `6.38 GB` (`1.62 GB` free) | `0.00 GB` | — | — |
+
+### 5.4 Live Needle-in-a-Haystack (NIAH) Exact Passkey Retrieval (`qwen3:4b-q4_K_M`, `bfp8`)
+
+| Context Length | KV Mode | Start (`10%` depth) | Middle (`50%` depth) | End (`90%` depth) | Score |
+|---:|---|:---:|:---:|:---:|:---:|
+| `2,048` | `on_device` | **PASS** | **PASS** | **PASS** | **`3 / 3`** |
+| `4,096` | `on_device` | **PASS** | **PASS** | **PASS** | **`3 / 3`** |
+| `8,192` | `on_device` | **PASS** | **PASS** | **PASS** | **`3 / 3`** |
+| `16,384` | `on_device` | **PASS** | **PASS** | **PASS** | **`3 / 3`** |
+| `32,768` | `host_ram` (`4K` hot + `28K` cold) | **PASS** *(cold RAM)* | **PASS** *(cold RAM)* | **PASS** *(hot `e75`)* | **`3 / 3`** |
+| **`40,960`** | **`host_ram` (`4K` hot + `36K` cold)** | **PASS** *(`15%` depth, cold RAM, `914268`)* | — | — | **`1 / 1`** |
+| **`4,096` (`B=4`)** | `on_device` (4 concurrent users) | — | — | — | **`4 / 4`** |
+| **Total** | | | | | **`16 / 16` single + `4 / 4` batched (`100.0%`)** |

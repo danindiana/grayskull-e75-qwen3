@@ -1,13 +1,18 @@
-"""Ollama-compatible local HTTP server backed by Tenstorrent Grayskull e75 (`device_id=1`).
+"""Standalone native `ttnn` HTTP inference server backed by Tenstorrent Grayskull e75 (`device_id=1`).
 
-Listens on `127.0.0.1:11435` by default (strictly distinct from host Ollama on port `11434`).
-Speaks the exact `/api/chat` and `/api/tags` JSON schema expected by CLAR Round 6/7+
-harnesses (`prompt_eval_count`, `eval_count`, `message.content`, `*_duration`), plus a
-batched `/api/chat_batch` endpoint exploiting Grayskull e75's 32-user `group_attn_matmul`
-throughput.
+Listens on `127.0.0.1:11435` by default (strictly distinct from optional host Ollama on port `11434`).
+Does NOT require the Ollama runtime daemon — serves directly from native `ttnn` on Grayskull `e75`:
+  - First-class OpenAI-compatible API: `POST /v1/chat/completions`, `GET /v1/models`
+  - Optional Ollama-compatible API:    `POST /api/chat`, `POST /api/chat_batch`, `GET /api/tags`
+  - Health & DRAM/Host-RAM telemetry:  `GET /health`
 
 Usage:
   source ../env.sh
+  # Default: 8K native on-device working context (B=1, auto-offload ready)
+  python3 e75_server.py --model qwen3:4b-q4_K_M --profile bfp8 --max-seq-len 8192 --kv-offload auto
+  # Ultra-long 32K–40K working context with Host-RAM paged KV offloading:
+  python3 e75_server.py --model qwen3:4b-q4_K_M --profile bfp8 --max-seq-len 32768 --kv-offload auto
+  # High-throughput 32-user batched mode:
   python3 e75_server.py --model qwen3:4b-q4_K_M --profile bfp8 --batch-size 32 --max-seq-len 512
 """
 
@@ -99,6 +104,12 @@ class E75InferenceBackend:
             "e75_metadata": {
                 "device_id": getattr(self.engine, "device_id", 1),
                 "weight_profile": getattr(self.engine, "weight_profile", "bfp8"),
+                "max_seq_len": getattr(self.engine, "max_seq_len", None),
+                "kv_offload_mode": (
+                    self.engine.kv_strategy.active_mode
+                    if getattr(self.engine, "kv_strategy", None) is not None
+                    else "on_device"
+                ),
                 "prefill_ms": round(float(res.prefill_ms), 2),
                 "decode_ms": round(float(res.decode_ms), 2),
                 "decode_tok_s": round(float(res.decode_tok_s), 2),
@@ -201,6 +212,79 @@ class E75InferenceBackend:
             "responses": responses,
         }
 
+    def openai_models(self) -> Dict[str, Any]:
+        return {
+            "object": "list",
+            "data": [
+                {
+                    "id": self.model_name,
+                    "object": "model",
+                    "created": int(time.time()),
+                    "owned_by": "tenstorrent-grayskull-e75-ttnn",
+                    "max_context_length": getattr(self.engine, "max_seq_len", None),
+                }
+            ],
+        }
+
+    def handle_openai_chat_completions(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        messages = payload.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("'messages' must be a non-empty list of {role, content} objects")
+        max_new_tokens = int(payload.get("max_tokens", payload.get("max_completion_tokens", 128)))
+        temperature = float(payload.get("temperature", 0.0))
+        top_p = float(payload.get("top_p", 0.95))
+        top_k = int(payload.get("top_k", 20))
+        seed = payload.get("seed", 42)
+        options: Dict[str, Any] = {}
+        if "enable_thinking" in payload:
+            options["enable_thinking"] = payload["enable_thinking"]
+
+        prompt_ids = self._encode_messages(messages, options)
+        with self._lock:
+            res = self.engine.generate(
+                prompt_ids,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                seed=seed,
+            )
+        stop_ids = self.engine.tokenizer.stop_token_ids
+        hit_stop = bool(res.generated_ids and res.generated_ids[-1] in stop_ids)
+        finish_reason = "stop" if hit_stop else ("length" if res.completion_tokens >= max_new_tokens else "stop")
+        return {
+            "id": f"chatcmpl-e75-{int(time.time() * 1000)}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": payload.get("model", self.model_name),
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": res.text},
+                    "finish_reason": finish_reason,
+                }
+            ],
+            "usage": {
+                "prompt_tokens": int(res.prompt_tokens),
+                "completion_tokens": int(res.completion_tokens),
+                "total_tokens": int(res.prompt_tokens + res.completion_tokens),
+            },
+            "e75_metadata": {
+                "device_id": getattr(self.engine, "device_id", 1),
+                "weight_profile": getattr(self.engine, "weight_profile", "bfp8"),
+                "max_seq_len": getattr(self.engine, "max_seq_len", None),
+                "kv_offload_mode": (
+                    self.engine.kv_strategy.active_mode
+                    if getattr(self.engine, "kv_strategy", None) is not None
+                    else "on_device"
+                ),
+                "prefill_ms": round(float(res.prefill_ms), 2),
+                "prefill_tok_s": round(float(res.prefill_tok_s), 2),
+                "decode_ms": round(float(res.decode_ms), 2),
+                "decode_tok_s": round(float(res.decode_tok_s), 2),
+            },
+        }
+
 
 def make_handler(backend: E75InferenceBackend) -> type[BaseHTTPRequestHandler]:
     class E75RequestHandler(BaseHTTPRequestHandler):
@@ -225,6 +309,8 @@ def make_handler(backend: E75InferenceBackend) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:
             if self.path in ("/health", "/"):
                 self._send_json(200, backend.health())
+            elif self.path == "/v1/models":
+                self._send_json(200, backend.openai_models())
             elif self.path == "/api/tags":
                 self._send_json(200, backend.tags())
             else:
@@ -233,7 +319,10 @@ def make_handler(backend: E75InferenceBackend) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:
             try:
                 payload = self._read_json()
-                if self.path == "/api/chat":
+                if self.path == "/v1/chat/completions":
+                    resp = backend.handle_openai_chat_completions(payload)
+                    self._send_json(200, resp)
+                elif self.path == "/api/chat":
                     resp = backend.handle_chat(payload)
                     self._send_json(200, resp)
                 elif self.path == "/api/chat_batch":
@@ -267,8 +356,13 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=11435)
     parser.add_argument("--model", default="qwen3:4b-q4_K_M")
     parser.add_argument("--profile", default="bfp8", choices=["bfp8", "bfp8_hifi4", "bfp4_mlp"])
-    parser.add_argument("--batch-size", type=int, default=32)
-    parser.add_argument("--max-seq-len", type=int, default=512)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--max-seq-len", type=int, default=8192)
+    parser.add_argument("--kv-offload", default="auto", choices=["auto", "on_device", "host_ram"])
+    parser.add_argument("--cold-backend", default="host_avx512", choices=["host_avx512", "pcie_stream"])
+    parser.add_argument("--hot-window", type=int, default=4096)
+    parser.add_argument("--chunk-size", type=int, default=256)
+    parser.add_argument("--page-size", type=int, default=512)
     parser.add_argument("--device-id", type=int, default=1)
     parser.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
     parser.add_argument("--pid-file", default=None)
@@ -282,7 +376,8 @@ def main() -> int:
 
     print(
         f"[e75-server] Loading {args.model} (profile={args.profile}, B={args.batch_size}, "
-        f"max_seq={args.max_seq_len}) on Grayskull e75 device_id={args.device_id}..."
+        f"max_seq={args.max_seq_len}, kv_offload={args.kv_offload}, cold={args.cold_backend}) "
+        f"on Grayskull e75 device_id={args.device_id}..."
     )
     engine = Qwen3E75Engine(
         args.model,
@@ -290,6 +385,11 @@ def main() -> int:
         weight_profile=args.profile,
         max_batch_size=args.batch_size,
         max_seq_len=args.max_seq_len,
+        kv_offload=args.kv_offload,
+        cold_attn_backend=args.cold_backend,
+        prefill_chunk_size=args.chunk_size,
+        hot_window_tokens=args.hot_window,
+        cold_page_size=args.page_size,
         cache_dir=args.cache_dir,
     )
     # Warmup kernels once before accepting HTTP traffic
@@ -310,7 +410,10 @@ def main() -> int:
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
 
-    print(f"[e75-server] Ready at http://{args.host}:{args.port} (/api/chat, /api/chat_batch, /api/tags, /health)")
+    print(
+        f"[e75-server] Ready at http://{args.host}:{args.port} "
+        "(/v1/chat/completions, /v1/models, /api/chat, /api/chat_batch, /api/tags, /health)"
+    )
     try:
         server.serve_forever()
     finally:

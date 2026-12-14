@@ -36,13 +36,55 @@ from gguf_loader import (
     Qwen3GGUFTokenizer,
     precompute_rope_cos_sin,
 )
+from paged_kv_offload import (
+    HostColdPageStore,
+    KVStrategy,
+    kv_kib_per_token,
+    max_safe_ctx_e75,
+    merge_online_softmax,
+    select_kv_strategy,
+)
 
 TILE_SIZE = 32
 LM_HEAD_NUM_CHUNKS = 4  # 151936 / 4 = 37984 = 1187 * 32 (exact tile multiple!)
+DEFAULT_PREFILL_CHUNK_SIZE = 256
+DECODE_BLOCK_BATCH = 8  # 8 blocks * 256 tokens = 2,048 tokens per online-softmax batch
+
+
+def _next_pow2_min8(n: int) -> int:
+    v = 8
+    while v < n:
+        v *= 2
+    return v
 
 
 def _round_up_tile(n: int) -> int:
     return ((n + TILE_SIZE - 1) // TILE_SIZE) * TILE_SIZE
+
+
+def _safe_slice(
+    tensor: ttnn.Tensor,
+    starts: Tuple[int, ...],
+    ends: Tuple[int, ...],
+) -> Tuple[ttnn.Tensor, bool]:
+    """Slice `tensor` safely; never aliases a full-shape persistent buffer for deallocation.
+
+    In `tt-metal v0.55.0`, calling `ttnn.slice` with `starts=(0,...)` and `ends==tensor.shape`
+    returns a zero-copy alias of the input tensor. Calling `.deallocate(True)` on that return
+    value frees the underlying persistent DRAM buffer in-place! This helper returns
+    `(result_tensor, owns_buffer)` so callers only deallocate when `owns_buffer` is True.
+    """
+    shape = tuple(int(d) for d in tensor.shape)
+    if all(s == 0 for s in starts) and tuple(ends) == shape:
+        return tensor, False
+    out = ttnn.slice(
+        tensor,
+        starts=starts,
+        ends=ends,
+        steps=(1,) * len(starts),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    return out, True
 
 
 def _bytes_per_elem(dtype: ttnn.DataType) -> float:
@@ -94,6 +136,11 @@ class Qwen3E75Engine:
         weight_profile: str = "bfp8",
         max_batch_size: int = 1,
         max_seq_len: int = 512,
+        kv_offload: str = "auto",
+        cold_attn_backend: str = "host_avx512",
+        prefill_chunk_size: int = DEFAULT_PREFILL_CHUNK_SIZE,
+        hot_window_tokens: int = 4096,
+        cold_page_size: int = 512,
         lm_head_chunks: int = LM_HEAD_NUM_CHUNKS,
         verify_e75_grid: bool = True,
         device: Optional[Any] = None,
@@ -101,18 +148,28 @@ class Qwen3E75Engine:
     ):
         if weight_profile not in ("bfp8", "bfp8_hifi4", "bfp4_mlp"):
             raise ValueError(f"Unsupported weight_profile: {weight_profile}")
-        if max_batch_size not in (1, 32):
-            # Hardware note: group_attn_matmul requires K_cache batch dim == Q tile height (32).
-            # For any B in 2..32 we allocate 32 cache slots; for B == 1 we allocate 1 slot.
-            max_batch_size = 32 if max_batch_size > 1 else 1
+        if max_batch_size < 1 or max_batch_size > 32:
+            raise ValueError(f"max_batch_size must be in [1, 32], got {max_batch_size}")
+        if prefill_chunk_size % TILE_SIZE != 0 or prefill_chunk_size < TILE_SIZE:
+            raise ValueError(f"prefill_chunk_size={prefill_chunk_size} must be a positive multiple of {TILE_SIZE}")
         if max_seq_len % TILE_SIZE != 0:
             max_seq_len = _round_up_tile(max_seq_len)
+        rope_table_len = (
+            ((max_seq_len + prefill_chunk_size - 1) // prefill_chunk_size) * prefill_chunk_size
+            if max_seq_len > prefill_chunk_size
+            else max_seq_len
+        )
 
         self.model_name = model_name
         self.device_id = device_id
         self.weight_profile = weight_profile
         self.max_batch_size = max_batch_size
         self.max_seq_len = max_seq_len
+        self.kv_offload_requested = kv_offload
+        self.cold_attn_backend = cold_attn_backend
+        self.prefill_chunk_size = prefill_chunk_size
+        self.hot_window_tokens_requested = hot_window_tokens
+        self.cold_page_size = cold_page_size
         self.lm_head_chunks = lm_head_chunks
         self._owns_device = device is None
         self.device = device
@@ -207,9 +264,9 @@ class Qwen3E75Engine:
                 "norm_and_rope",
             )
 
-            # RoPE cos/sin tables on device: (1, 1, max_seq_len, head_dim)
+            # RoPE cos/sin tables on device: (1, 1, rope_table_len, head_dim)
             cos_pt, sin_pt = precompute_rope_cos_sin(
-                self.cfg.head_dim, self.max_seq_len, self.cfg.rope_theta
+                self.cfg.head_dim, rope_table_len, self.cfg.rope_theta
             )
             self.cos_pt = cos_pt
             self.sin_pt = sin_pt
@@ -296,13 +353,75 @@ class Qwen3E75Engine:
                     )
                 )
 
+        # Resolve KV placement strategy using actual uploaded weight DRAM footprint
+        weights_gib = sum(self.dram_bytes.values()) / (1024.0 ** 3)
+        kv_kib = kv_kib_per_token(self.cfg.num_layers, self.cfg.num_kv_heads, self.cfg.head_dim, 2)
+        self.kv_strategy: KVStrategy = select_kv_strategy(
+            weights_gib=weights_gib,
+            kv_kib_per_tok=kv_kib,
+            max_seq_len=self.max_seq_len,
+            batch_size=self.max_batch_size,
+            kv_offload=self.kv_offload_requested,
+            cold_attn_backend=self.cold_attn_backend,
+            chunk_size=self.prefill_chunk_size,
+            page_size=self.cold_page_size,
+            hot_window_tokens=self.hot_window_tokens_requested,
+        )
+
+        # Use legacy contiguous KV cache ONLY for short compact on-device profiles
+        # (preserves v0.1.0 group_attn_matmul B=32 fast path with zero overhead).
+        self._use_paged_kv: bool = not (
+            self.kv_strategy.active_mode == "on_device"
+            and (
+                self.max_seq_len <= self.prefill_chunk_size
+                or (self.max_batch_size == 32 and self.max_seq_len <= 512)
+            )
+        )
+        self._kv_block_size: int = self.prefill_chunk_size
+        self._blocks_per_user: int = (
+            math.ceil(self.kv_strategy.hot_window_tokens / self._kv_block_size)
+            if self._use_paged_kv
+            else 0
+        )
+
         # Allocate persistent KV caches in bfloat16 DRAM (Grayskull #12931 requires bfloat16 cache)
         self.k_caches: List[ttnn.Tensor] = []
         self.v_caches: List[ttnn.Tensor] = []
+        self.k_tail_caches: List[ttnn.Tensor] = []
+        self.v_tail_caches: List[ttnn.Tensor] = []
+        self._page_table_cache: Dict[Tuple[int, ...], ttnn.Tensor] = {}
+        self.cold_kv_store: Optional[HostColdPageStore] = (
+            HostColdPageStore(
+                num_layers=self.cfg.num_layers,
+                num_kv_heads=self.cfg.num_kv_heads,
+                head_dim=self.cfg.head_dim,
+                page_size=self.kv_strategy.page_size,
+            )
+            if self.kv_strategy.active_mode == "host_ram"
+            else None
+        )
+        # Per-user logical/hot tracking for paged & host-RAM tiered modes
+        self._user_seq_lens: List[int] = [0 for _ in range(self.max_batch_size)]
+        self._hot_start_pos: int = 0
+        self._hot_phys_blocks: List[int] = []
+        self._free_hot_blocks: List[int] = []
         self._allocate_kv_caches()
 
-        # Precompute attention scale
+        # Precompute attention scale & SDPA program configs for chunked FlashAttention-2
+        # exp_approx_mode=False ensures exact online-softmax rescaling across 16K–40K tokens!
         self.attn_scale = 1.0 / math.sqrt(self.cfg.head_dim)
+        self.sdpa_chunk_cfg_128 = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.grid_coord,
+            q_chunk_size=128,
+            k_chunk_size=128,
+            exp_approx_mode=False,
+        )
+        self.sdpa_chunk_cfg_64 = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.grid_coord,
+            q_chunk_size=64,
+            k_chunk_size=64,
+            exp_approx_mode=False,
+        )
         self.load_time_s = time.perf_counter() - t0
 
         # Reusable decode mask cache keyed by (kv_pad, tuple_of_valid_lens)
@@ -393,25 +512,86 @@ class Qwen3E75Engine:
             del lm_w_f32
 
     def _allocate_kv_caches(self) -> None:
-        kv_shape = (
-            self.max_batch_size,
+        if not self._use_paged_kv:
+            kv_shape = (
+                self.max_batch_size,
+                self.cfg.num_kv_heads,
+                self.max_seq_len,
+                self.cfg.head_dim,
+            )
+            zeros = torch.zeros(kv_shape, dtype=torch.bfloat16)
+            for _ in range(self.cfg.num_layers):
+                self.k_caches.append(self._to_dev(zeros, ttnn.bfloat16, "kv_cache"))
+                self.v_caches.append(self._to_dev(zeros, ttnn.bfloat16, "kv_cache"))
+            return
+
+        # Paged block pool: [num_blocks, n_kv, block_size=256, head_dim]
+        # Identical total element count to contiguous, while enabling native
+        # paged_fill_cache + chunked_scaled_dot_product_attention + host-RAM eviction.
+        num_blocks = self.max_batch_size * self._blocks_per_user
+        paged_shape = (
+            num_blocks,
             self.cfg.num_kv_heads,
-            self.max_seq_len,
+            self._kv_block_size,
             self.cfg.head_dim,
         )
-        zeros = torch.zeros(kv_shape, dtype=torch.bfloat16)
+        zeros_paged = torch.zeros(paged_shape, dtype=torch.bfloat16)
+        tail_shape = (
+            self.max_batch_size,
+            self.cfg.num_kv_heads,
+            self._kv_block_size,
+            self.cfg.head_dim,
+        )
+        zeros_tail = torch.zeros(tail_shape, dtype=torch.bfloat16)
         for _ in range(self.cfg.num_layers):
-            self.k_caches.append(self._to_dev(zeros, ttnn.bfloat16, "kv_cache"))
-            self.v_caches.append(self._to_dev(zeros, ttnn.bfloat16, "kv_cache"))
+            self.k_caches.append(self._to_dev(zeros_paged, ttnn.bfloat16, "kv_cache"))
+            self.v_caches.append(self._to_dev(zeros_paged, ttnn.bfloat16, "kv_cache"))
+            self.k_tail_caches.append(self._to_dev(zeros_tail, ttnn.bfloat16, "kv_cache"))
+            self.v_tail_caches.append(self._to_dev(zeros_tail, ttnn.bfloat16, "kv_cache"))
+        self._hot_phys_blocks = []
+        self._free_hot_blocks = list(range(num_blocks))
+
+    def _get_page_table_tt(self, block_ids: Sequence[int]) -> ttnn.Tensor:
+        """Build or fetch a 32-byte-aligned INT32 ROW_MAJOR page table tensor [1, pt_cols]."""
+        pt_cols = _next_pow2_min8(max(1, len(block_ids)))
+        padded = tuple(int(b) for b in block_ids) + (0,) * (pt_cols - len(block_ids))
+        cached = self._page_table_cache.get(padded)
+        if cached is not None:
+            return cached
+        if len(self._page_table_cache) >= 256:
+            old_k, old_v = next(iter(self._page_table_cache.items()))
+            old_v.deallocate(True)
+            del self._page_table_cache[old_k]
+        pt_host = torch.tensor([list(padded)], dtype=torch.int32)
+        pt_tt = ttnn.from_torch(
+            pt_host,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self._page_table_cache[padded] = pt_tt
+        return pt_tt
 
     def reset_kv_cache(self) -> None:
-        """Clear decode mask cache (KV slots are overwritten on next prefill)."""
-        # fill_cache overwrites slots 0..S_pad-1 on prefill and attention mask masks >= cur_pos.
-        # No need to reallocate DRAM buffers.
-        pass
+        """Clear logical KV tracking and Host-RAM cold pages (DRAM buffers reused in-place)."""
+        self._user_seq_lens = [0 for _ in range(self.max_batch_size)]
+        self._hot_start_pos = 0
+        if self._use_paged_kv:
+            num_blocks = self.max_batch_size * self._blocks_per_user
+            self._hot_phys_blocks = []
+            self._free_hot_blocks = list(range(num_blocks))
+        if self.cold_kv_store is not None:
+            self.cold_kv_store.reset()
 
     def dram_report(self) -> Dict[str, Any]:
         total_b = sum(self.dram_bytes.values())
+        if self.kv_strategy.active_mode == "host_ram":
+            kv_layout = "paged_host_ram"
+        elif self._use_paged_kv:
+            kv_layout = "paged_on_device"
+        else:
+            kv_layout = "contiguous_on_device"
         return {
             "device_id": self.device_id,
             "worker_grid": f"{self.grid_coord.x}x{self.grid_coord.y}",
@@ -419,11 +599,14 @@ class Qwen3E75Engine:
             "weight_profile": self.weight_profile,
             "max_batch_size": self.max_batch_size,
             "max_seq_len": self.max_seq_len,
+            "kv_layout": kv_layout,
+            "kv_strategy": self.kv_strategy.to_dict(),
             "breakdown_mb": {k: round(v / (1024 * 1024), 2) for k, v in self.dram_bytes.items()},
             "total_allocated_mb": round(total_b / (1024 * 1024), 2),
             "total_allocated_gb": round(total_b / (1024 ** 3), 3),
             "device_dram_capacity_gb": 8.0,
             "headroom_gb": round(8.0 - total_b / (1024 ** 3), 3),
+            "host_ram_kv_gb": round(self.cold_kv_store.host_ram_gb(), 3) if self.cold_kv_store else 0.0,
             "load_time_s": round(self.load_time_s, 2),
         }
 
@@ -431,15 +614,21 @@ class Qwen3E75Engine:
         if self._closed:
             return
         self._closed = True
-        for t in self._decode_mask_cache.values():
-            try:
-                t.deallocate(True)
-            except Exception:
-                pass
-        self._decode_mask_cache.clear()
+        for cache_dict in (
+            getattr(self, "_decode_mask_cache", {}),
+            getattr(self, "_page_table_cache", {}),
+        ):
+            for t in cache_dict.values():
+                try:
+                    t.deallocate(True)
+                except Exception:
+                    pass
+            cache_dict.clear()
         for lst in (
             getattr(self, "k_caches", []),
             getattr(self, "v_caches", []),
+            getattr(self, "k_tail_caches", []),
+            getattr(self, "v_tail_caches", []),
             getattr(self, "lm_head_weights", []),
         ):
             for t in lst:
@@ -448,6 +637,8 @@ class Qwen3E75Engine:
                 except Exception:
                     pass
             lst.clear()
+        if getattr(self, "cold_kv_store", None) is not None:
+            self.cold_kv_store.reset()
         for lw in getattr(self, "layers", []):
             for attr in ("attn_norm", "w_qkv", "q_norm", "k_norm", "w_o", "ffn_norm", "w_gate", "w_up", "w_down"):
                 try:
@@ -581,6 +772,141 @@ class Qwen3E75Engine:
         x.deallocate(True)
         return out
 
+    def _run_qkv_qk_rope(
+        self,
+        x: ttnn.Tensor,
+        lw: LayerWeightsTT,
+        cos_t: ttnn.Tensor,
+        sin_t: ttnn.Tensor,
+        decode_pos: Optional[int] = None,
+    ) -> Tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
+        """RMSNorm -> fused QKV -> head split -> Qwen3 QK-Norm -> RoPE."""
+        x_norm = ttnn.rms_norm(
+            x,
+            weight=lw.attn_norm,
+            epsilon=self.cfg.rms_norm_eps,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        qkv = ttnn.matmul(
+            x_norm,
+            lw.w_qkv,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            dtype=ttnn.bfloat16,
+            core_grid=self.core_grid,
+            compute_kernel_config=self.attn_compute_cfg,
+        )
+        x_norm.deallocate(True)
+
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+            qkv,
+            num_heads=self.cfg.num_attention_heads,
+            num_kv_heads=self.cfg.num_kv_heads,
+            transpose_k_heads=False,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        qkv.deallocate(True)
+
+        q_n = ttnn.rms_norm(
+            q, weight=lw.q_norm, epsilon=self.cfg.rms_norm_eps, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        q.deallocate(True)
+        k_n = ttnn.rms_norm(
+            k, weight=lw.k_norm, epsilon=self.cfg.rms_norm_eps, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        k.deallocate(True)
+
+        if decode_pos is None:
+            q_r = ttnn.experimental.rotary_embedding(
+                q_n, cos_t, sin_t, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            k_r = ttnn.experimental.rotary_embedding(
+                k_n, cos_t, sin_t, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+        else:
+            q_r = ttnn.experimental.rotary_embedding(
+                q_n, cos_t, sin_t, decode_pos, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+            k_r = ttnn.experimental.rotary_embedding(
+                k_n, cos_t, sin_t, decode_pos, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            )
+        q_n.deallocate(True)
+        k_n.deallocate(True)
+        return q_r, k_r, v
+
+    def _run_attn_out_and_mlp(
+        self,
+        x: ttnn.Tensor,
+        attn: ttnn.Tensor,
+        lw: LayerWeightsTT,
+    ) -> ttnn.Tensor:
+        """nlp_concat_heads -> W_o -> residual add -> SwiGLU MLP + residual."""
+        attn_cat = ttnn.experimental.nlp_concat_heads(
+            attn, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        attn.deallocate(True)
+
+        attn_proj = ttnn.matmul(
+            attn_cat,
+            lw.w_o,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            dtype=ttnn.bfloat16,
+            core_grid=self.core_grid,
+            compute_kernel_config=self.attn_compute_cfg,
+        )
+        attn_cat.deallocate(True)
+
+        x_res = ttnn.add(x, attn_proj, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        attn_proj.deallocate(True)
+        x.deallocate(True)
+        return self._run_mlp(x_res, lw)
+
+    def _sdpa_cfg_for_chunk(self, c_pad: int, chunk_start_idx: int) -> Any:
+        if c_pad % 128 == 0 and chunk_start_idx % 128 == 0:
+            return self.sdpa_chunk_cfg_128
+        if c_pad % 64 == 0 and chunk_start_idx % 64 == 0:
+            return self.sdpa_chunk_cfg_64
+        return ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=self.grid_coord,
+            q_chunk_size=32,
+            k_chunk_size=32,
+            exp_approx_mode=False,
+        )
+
+    def _run_final_norm_and_lm_head(
+        self,
+        x_last_chunk: ttnn.Tensor,
+        c_len: int,
+        c_pad: int,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Run final RMSNorm on the last chunk and 4-chunk LM head on the last token's tile."""
+        x_final = ttnn.rms_norm(
+            x_last_chunk,
+            weight=self.final_norm_w,
+            epsilon=self.cfg.rms_norm_eps,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        x_last_chunk.deallocate(True)
+        x_final_host = ttnn.to_torch(x_final)[0, 0, :c_len, :].float()
+
+        last_idx = c_len - 1
+        tile_start = (last_idx // TILE_SIZE) * TILE_SIZE
+        offset_in_tile = last_idx - tile_start
+        if c_pad > TILE_SIZE:
+            x_last_tile = ttnn.slice(
+                x_final,
+                starts=(0, 0, tile_start, 0),
+                ends=(1, 1, tile_start + TILE_SIZE, self.cfg.hidden_size),
+                steps=(1, 1, 1, 1),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            x_final.deallocate(True)
+        else:
+            x_last_tile = x_final
+
+        tile_logits = self._run_lm_head(x_last_tile, offset_in_tile + 1)
+        x_last_tile.deallocate(True)
+        return tile_logits[offset_in_tile : offset_in_tile + 1, :], x_final_host
+
     # ------------------------------------------------------------------
     # Prefill & Decode Forward Passes
     # ------------------------------------------------------------------
@@ -596,9 +922,13 @@ class Qwen3E75Engine:
     ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """Prefill a single prompt into KV cache slot `user_id`.
 
-        Returns:
-          - logits: shape `(1, vocab)` for the last prompt token (or `(seq_len, vocab)` if `return_all_logits=True`)
-          - traces: optional dict of layer hidden states `(1, seq_len, hidden_size)` when `return_layer_outputs=True`
+        Automatically dispatches:
+          - Single-shot prefill for legacy compact short contexts (`<= 256` tokens).
+          - Chunk-outer FlashAttention-2 prefill (`chunk_size = 256`) for native on-device
+            long context (`4K / 8K / 16K` on `4B bfp8`, `32K` on `0.6B`, and `B=4/8/16`).
+          - Layer-outer chunked prefill with single-layer scratch KV + one-time cold prefix
+            offload to Host DDR5 RAM when `kv_strategy.active_mode == "host_ram"` and
+            `seq_len > hot_window_tokens` (`32K–40K` tokens on `4B bfp8`).
         """
         seq_len = len(token_ids)
         if seq_len == 0:
@@ -611,7 +941,24 @@ class Qwen3E75Engine:
         if user_id < 0 or user_id >= self.max_batch_size:
             raise ValueError(f"user_id={user_id} out of range [0, {self.max_batch_size})")
 
-        # Host embedding lookup + zero-pad to tile boundary
+        if self._use_paged_kv:
+            if (
+                self.kv_strategy.active_mode == "host_ram"
+                and seq_len > self.kv_strategy.hot_window_tokens
+            ):
+                return self._prefill_layer_outer_host_ram(
+                    token_ids,
+                    return_layer_outputs=return_layer_outputs,
+                    return_all_logits=return_all_logits,
+                )
+            return self._prefill_chunked_on_device(
+                token_ids,
+                user_id=user_id,
+                return_layer_outputs=return_layer_outputs,
+                return_all_logits=return_all_logits,
+            )
+
+        # Legacy compact single-shot path (s_pad <= 256 or B=32 short context)
         emb = torch.zeros((1, 1, s_pad, self.cfg.hidden_size), dtype=torch.bfloat16)
         idx_t = torch.tensor(list(token_ids), dtype=torch.long)
         emb[0, 0, :seq_len, :] = self.embed_tokens_host[idx_t]
@@ -628,73 +975,15 @@ class Qwen3E75Engine:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-        # Slice RoPE cos/sin to exact padded prefill length
-        cos_sl = ttnn.slice(
-            self.cos_tt,
-            starts=(0, 0, 0, 0),
-            ends=(1, 1, s_pad, self.cfg.head_dim),
-            steps=(1, 1, 1, 1),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        sin_sl = ttnn.slice(
-            self.sin_tt,
-            starts=(0, 0, 0, 0),
-            ends=(1, 1, s_pad, self.cfg.head_dim),
-            steps=(1, 1, 1, 1),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
+        cos_sl, owns_cos = _safe_slice(self.cos_tt, (0, 0, 0, 0), (1, 1, s_pad, self.cfg.head_dim))
+        sin_sl, owns_sin = _safe_slice(self.sin_tt, (0, 0, 0, 0), (1, 1, s_pad, self.cfg.head_dim))
 
         for idx, lw in enumerate(self.layers):
-            x_norm = ttnn.rms_norm(
-                x,
-                weight=lw.attn_norm,
-                epsilon=self.cfg.rms_norm_eps,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-            qkv = ttnn.matmul(
-                x_norm,
-                lw.w_qkv,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                dtype=ttnn.bfloat16,
-                core_grid=self.core_grid,
-                compute_kernel_config=self.attn_compute_cfg,
-            )
-            x_norm.deallocate(True)
+            q_r, k_r, v = self._run_qkv_qk_rope(x, lw, cos_sl, sin_sl)
 
-            q, k, v = ttnn.experimental.nlp_create_qkv_heads(
-                qkv,
-                num_heads=self.cfg.num_attention_heads,
-                num_kv_heads=self.cfg.num_kv_heads,
-                transpose_k_heads=False,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-            qkv.deallocate(True)
-
-            # Qwen3 QK-Norm (per-head RMSNorm BEFORE RoPE)
-            q_n = ttnn.rms_norm(
-                q, weight=lw.q_norm, epsilon=self.cfg.rms_norm_eps, memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
-            q.deallocate(True)
-            k_n = ttnn.rms_norm(
-                k, weight=lw.k_norm, epsilon=self.cfg.rms_norm_eps, memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
-            k.deallocate(True)
-
-            # RoPE
-            q_r = ttnn.experimental.rotary_embedding(
-                q_n, cos_sl, sin_sl, memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
-            q_n.deallocate(True)
-            k_r = ttnn.experimental.rotary_embedding(
-                k_n, cos_sl, sin_sl, memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
-            k_n.deallocate(True)
-
-            # Fill persistent KV cache for user_id
             ttnn.fill_cache(self.k_caches[idx], k_r, user_id)
             ttnn.fill_cache(self.v_caches[idx], v, user_id)
 
-            # Native Grayskull GQA Causal SDPA (verified PCC = 0.9994)
             attn = ttnn.transformer.scaled_dot_product_attention(
                 q_r,
                 k_r,
@@ -707,35 +996,16 @@ class Qwen3E75Engine:
             k_r.deallocate(True)
             v.deallocate(True)
 
-            attn_cat = ttnn.experimental.nlp_concat_heads(
-                attn, memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
-            attn.deallocate(True)
-
-            attn_proj = ttnn.matmul(
-                attn_cat,
-                lw.w_o,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                dtype=ttnn.bfloat16,
-                core_grid=self.core_grid,
-                compute_kernel_config=self.attn_compute_cfg,
-            )
-            attn_cat.deallocate(True)
-
-            x_res = ttnn.add(x, attn_proj, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            attn_proj.deallocate(True)
-            x.deallocate(True)
-
-            # SwiGLU MLP + residual
-            x = self._run_mlp(x_res, lw)
+            x = self._run_attn_out_and_mlp(x, attn, lw)
 
             if return_layer_outputs:
                 traces[f"layer_{idx}"] = ttnn.to_torch(x)[0, 0, :seq_len, :].float().unsqueeze(0)
 
-        cos_sl.deallocate(True)
-        sin_sl.deallocate(True)
+        if owns_cos:
+            cos_sl.deallocate(True)
+        if owns_sin:
+            sin_sl.deallocate(True)
 
-        # Final RMSNorm
         x_final = ttnn.rms_norm(
             x,
             weight=self.final_norm_w,
@@ -752,7 +1022,6 @@ class Qwen3E75Engine:
             x_final.deallocate(True)
             return logits, traces
 
-        # Only run LM head on the single 32-row tile containing the last prompt token!
         last_idx = seq_len - 1
         tile_start = (last_idx // TILE_SIZE) * TILE_SIZE
         offset_in_tile = last_idx - tile_start
@@ -771,6 +1040,973 @@ class Qwen3E75Engine:
         tile_logits = self._run_lm_head(x_last_tile, offset_in_tile + 1)
         x_last_tile.deallocate(True)
         return tile_logits[offset_in_tile : offset_in_tile + 1, :], traces
+
+    @torch.no_grad()
+    def _prefill_chunked_on_device(
+        self,
+        token_ids: Sequence[int],
+        *,
+        user_id: int = 0,
+        return_layer_outputs: bool = False,
+        return_all_logits: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """Chunk-outer FlashAttention-2 prefill (`chunk_size = 256`) natively in e75 DRAM."""
+        seq_len = len(token_ids)
+        chunk_size = self._kv_block_size
+        user_block_base = user_id * self._blocks_per_user
+        num_chunks = math.ceil(seq_len / chunk_size)
+
+        if self.kv_strategy.active_mode == "host_ram":
+            # Prompt fits entirely inside hot window (0 cold pages)
+            if self.cold_kv_store is not None:
+                self.cold_kv_store.reset()
+            self._hot_start_pos = 0
+            num_full = seq_len // chunk_size
+            self._hot_phys_blocks = list(range(num_full))
+            self._free_hot_blocks = list(range(num_full, self._blocks_per_user))
+
+        self._user_seq_lens[user_id] = seq_len
+
+        traces: Dict[str, torch.Tensor] = {}
+        layer_trace_chunks: Dict[str, List[torch.Tensor]] = {}
+        if return_layer_outputs:
+            idx_all = torch.tensor(list(token_ids), dtype=torch.long)
+            traces["embed"] = self.embed_tokens_host[idx_all].float().unsqueeze(0)
+            for idx in range(self.cfg.num_layers):
+                layer_trace_chunks[f"layer_{idx}"] = []
+            layer_trace_chunks["final_norm"] = []
+
+        all_logits_chunks: List[torch.Tensor] = []
+        last_logits: Optional[torch.Tensor] = None
+
+        user_full_blocks = [user_block_base + c for c in range(num_chunks)]
+        full_pt = self._get_page_table_tt(user_full_blocks)
+
+        for c in range(num_chunks):
+            pos = c * chunk_size
+            c_tokens = token_ids[pos : pos + chunk_size]
+            c_len = len(c_tokens)
+            # For multi-chunk prompts (num_chunks > 1), pad the final chunk to full `chunk_size` (256)
+            # so chunked_scaled_dot_product_attention always reuses the single fast 128x128 kernel!
+            # Causal masking strictly prevents tokens < c_len from attending to zero-padded slots >= c_len.
+            c_pad = chunk_size if num_chunks > 1 else _round_up_tile(c_len)
+            phys_blk = user_block_base + c
+            single_pt = self._get_page_table_tt([phys_blk])
+            is_partial_tail = c_len < chunk_size
+
+            emb = torch.zeros((1, 1, c_pad, self.cfg.hidden_size), dtype=torch.bfloat16)
+            idx_t = torch.tensor(list(c_tokens), dtype=torch.long)
+            emb[0, 0, :c_len, :] = self.embed_tokens_host[idx_t]
+
+            x = ttnn.from_torch(
+                emb,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+            cos_sl, owns_cos = _safe_slice(self.cos_tt, (0, 0, pos, 0), (1, 1, pos + c_pad, self.cfg.head_dim))
+            sin_sl, owns_sin = _safe_slice(self.sin_tt, (0, 0, pos, 0), (1, 1, pos + c_pad, self.cfg.head_dim))
+            sdpa_cfg = self._sdpa_cfg_for_chunk(c_pad, pos)
+
+            for idx, lw in enumerate(self.layers):
+                q_r, k_r, v = self._run_qkv_qk_rope(x, lw, cos_sl, sin_sl)
+
+                # Write chunk K/V directly into physical page `phys_blk` on e75
+                ttnn.experimental.paged_fill_cache(self.k_caches[idx], k_r, single_pt, batch_idx=0)
+                ttnn.experimental.paged_fill_cache(self.v_caches[idx], v, single_pt, batch_idx=0)
+                if is_partial_tail:
+                    # Also populate tail buffer so decode_step can append at cur_pos % 256 via update_cache
+                    ttnn.fill_cache(self.k_tail_caches[idx], k_r, user_id)
+                    ttnn.fill_cache(self.v_tail_caches[idx], v, user_id)
+
+                if c == 0:
+                    attn = ttnn.transformer.scaled_dot_product_attention(
+                        q_r,
+                        k_r,
+                        v,
+                        is_causal=True,
+                        scale=self.attn_scale,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        program_config=sdpa_cfg,
+                        compute_kernel_config=self.attn_compute_cfg,
+                    )
+                else:
+                    attn = ttnn.transformer.chunked_scaled_dot_product_attention(
+                        q_r,
+                        self.k_caches[idx],
+                        self.v_caches[idx],
+                        full_pt,
+                        chunk_start_idx=pos,
+                        scale=self.attn_scale,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        program_config=sdpa_cfg,
+                        compute_kernel_config=self.attn_compute_cfg,
+                    )
+                q_r.deallocate(True)
+                k_r.deallocate(True)
+                v.deallocate(True)
+
+                x = self._run_attn_out_and_mlp(x, attn, lw)
+                if return_layer_outputs:
+                    layer_trace_chunks[f"layer_{idx}"].append(ttnn.to_torch(x)[0, 0, :c_len, :].float())
+
+            if owns_cos:
+                cos_sl.deallocate(True)
+            if owns_sin:
+                sin_sl.deallocate(True)
+
+            if return_all_logits or return_layer_outputs:
+                x_final = ttnn.rms_norm(
+                    x,
+                    weight=self.final_norm_w,
+                    epsilon=self.cfg.rms_norm_eps,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                x.deallocate(True)
+                if return_layer_outputs:
+                    layer_trace_chunks["final_norm"].append(ttnn.to_torch(x_final)[0, 0, :c_len, :].float())
+                if return_all_logits:
+                    all_logits_chunks.append(self._run_lm_head(x_final, c_len))
+                    x_final.deallocate(True)
+                elif c == num_chunks - 1:
+                    last_idx = c_len - 1
+                    tile_start = (last_idx // TILE_SIZE) * TILE_SIZE
+                    offset_in_tile = last_idx - tile_start
+                    if c_pad > TILE_SIZE:
+                        x_last_tile = ttnn.slice(
+                            x_final,
+                            starts=(0, 0, tile_start, 0),
+                            ends=(1, 1, tile_start + TILE_SIZE, self.cfg.hidden_size),
+                            steps=(1, 1, 1, 1),
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        x_final.deallocate(True)
+                    else:
+                        x_last_tile = x_final
+                    tile_logits = self._run_lm_head(x_last_tile, offset_in_tile + 1)
+                    x_last_tile.deallocate(True)
+                    last_logits = tile_logits[offset_in_tile : offset_in_tile + 1, :]
+                else:
+                    x_final.deallocate(True)
+            elif c == num_chunks - 1:
+                last_logits, _ = self._run_final_norm_and_lm_head(x, c_len, c_pad)
+            else:
+                x.deallocate(True)
+
+        if return_layer_outputs:
+            for k_tr, chunks_tr in layer_trace_chunks.items():
+                traces[k_tr] = torch.cat(chunks_tr, dim=0).unsqueeze(0)
+
+        if return_all_logits:
+            return torch.cat(all_logits_chunks, dim=0), traces
+        assert last_logits is not None
+        return last_logits, traces
+
+    @torch.no_grad()
+    def _prefill_layer_outer_host_ram(
+        self,
+        token_ids: Sequence[int],
+        *,
+        return_layer_outputs: bool = False,
+        return_all_logits: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """Layer-outer chunked prefill for `32K–40K` tokens via Host-RAM paged KV offloading.
+
+        Architecture:
+          - Allocates ONE shared single-layer scratch KV buffer on `e75` (`128–160 MiB`,
+            reused across all 36 layers).
+          - For each layer `idx = 0..L-1`:
+              1. Runs all `C = 256` chunks through layer `idx` on `e75` with exact native
+                 FlashAttention-2 (`chunked_scaled_dot_product_attention`) over `k_scratch/v_scratch`.
+              2. Offloads the cold prefix `[0 : cold_len)` ONCE per layer to `HostColdPageStore`
+                 in Host DDR5 RAM (`page_size = 512` tokens).
+              3. Copies the hot tail `[cold_len : seq_len)` directly on-device into layer `idx`'s
+                 persistent hot KV window (`self.k_caches[idx]`, `self.v_caches[idx]`, and tail).
+          - Deallocates scratch KV buffer immediately after layer `L-1`.
+          - Peak `e75` DRAM stays `~4.7 GiB` even at `40,960` tokens!
+        """
+        assert self.cold_kv_store is not None
+        seq_len = len(token_ids)
+        chunk_size = self._kv_block_size
+        page_size = self.kv_strategy.page_size
+        hot_cap = self.kv_strategy.hot_window_tokens
+        num_chunks = math.ceil(seq_len / chunk_size)
+        s_pad = num_chunks * chunk_size
+
+        # Partition [0, seq_len) into cold prefix [0, cold_len) (multiple of page_size)
+        # and hot suffix [cold_len, seq_len) with 0 < hot_len <= hot_cap.
+        cold_len = ((seq_len - hot_cap + page_size - 1) // page_size) * page_size
+        cold_len = max(0, min(cold_len, (seq_len // page_size) * page_size))
+        if seq_len - cold_len == 0 and cold_len >= page_size:
+            cold_len -= page_size
+        hot_len = seq_len - cold_len
+        cold_blocks = cold_len // chunk_size
+        hot_full_blocks = hot_len // chunk_size
+        hot_tail_len = hot_len % chunk_size
+
+        # Host activation buffer [s_pad, hidden_size] in bf16 (~160 MiB at 32K)
+        x_host = torch.zeros((s_pad, self.cfg.hidden_size), dtype=torch.bfloat16)
+        idx_all = torch.tensor(list(token_ids), dtype=torch.long)
+        x_host[:seq_len, :] = self.embed_tokens_host[idx_all]
+
+        traces: Dict[str, torch.Tensor] = {}
+        if return_layer_outputs:
+            traces["embed"] = x_host[:seq_len, :].float().unsqueeze(0)
+
+        self.cold_kv_store.reset()
+        self._user_seq_lens[0] = seq_len
+        self._hot_start_pos = cold_len
+        self._hot_phys_blocks = list(range(hot_full_blocks))
+        self._free_hot_blocks = list(range(hot_full_blocks, self._blocks_per_user))
+
+        # Single-layer scratch KV buffers on e75 (reused across all layers)
+        scratch_shape = (num_chunks, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim)
+        zeros_scratch = torch.zeros(scratch_shape, dtype=torch.bfloat16)
+        k_scratch = ttnn.from_torch(
+            zeros_scratch,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        v_scratch = ttnn.from_torch(
+            zeros_scratch,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        del zeros_scratch
+
+        scratch_full_pt = self._get_page_table_tt(list(range(num_chunks)))
+        blocks_per_page = page_size // chunk_size
+
+        try:
+            for idx, lw in enumerate(self.layers):
+                for c in range(num_chunks):
+                    pos = c * chunk_size
+                    c_len = min(chunk_size, seq_len - pos)
+                    c_pad = chunk_size
+                    single_pt = self._get_page_table_tt([c])
+
+                    x_chunk_pt = x_host[pos : pos + c_pad, :].unsqueeze(0).unsqueeze(0).contiguous()
+                    x_tt = ttnn.from_torch(
+                        x_chunk_pt,
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.device,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    cos_sl = ttnn.slice(
+                        self.cos_tt,
+                        starts=(0, 0, pos, 0),
+                        ends=(1, 1, pos + c_pad, self.cfg.head_dim),
+                        steps=(1, 1, 1, 1),
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    sin_sl = ttnn.slice(
+                        self.sin_tt,
+                        starts=(0, 0, pos, 0),
+                        ends=(1, 1, pos + c_pad, self.cfg.head_dim),
+                        steps=(1, 1, 1, 1),
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    sdpa_cfg = self._sdpa_cfg_for_chunk(c_pad, pos)
+
+                    q_r, k_r, v = self._run_qkv_qk_rope(x_tt, lw, cos_sl, sin_sl)
+                    cos_sl.deallocate(True)
+                    sin_sl.deallocate(True)
+
+                    ttnn.experimental.paged_fill_cache(k_scratch, k_r, single_pt, batch_idx=0)
+                    ttnn.experimental.paged_fill_cache(v_scratch, v, single_pt, batch_idx=0)
+
+                    if c == 0:
+                        attn = ttnn.transformer.scaled_dot_product_attention(
+                            q_r,
+                            k_r,
+                            v,
+                            is_causal=True,
+                            scale=self.attn_scale,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                            program_config=sdpa_cfg,
+                            compute_kernel_config=self.attn_compute_cfg,
+                        )
+                    else:
+                        attn = ttnn.transformer.chunked_scaled_dot_product_attention(
+                            q_r,
+                            k_scratch,
+                            v_scratch,
+                            scratch_full_pt,
+                            chunk_start_idx=pos,
+                            scale=self.attn_scale,
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                            program_config=sdpa_cfg,
+                            compute_kernel_config=self.attn_compute_cfg,
+                        )
+                    q_r.deallocate(True)
+                    k_r.deallocate(True)
+                    v.deallocate(True)
+
+                    x_out = self._run_attn_out_and_mlp(x_tt, attn, lw)
+                    x_host[pos : pos + c_pad, :] = ttnn.to_torch(x_out)[0, 0, :c_pad, :].to(torch.bfloat16)
+                    x_out.deallocate(True)
+
+                if return_layer_outputs:
+                    traces[f"layer_{idx}"] = x_host[:seq_len, :].float().unsqueeze(0)
+
+                # 1. Offload cold prefix [0 : cold_blocks) ONCE per layer to Host DDR5 RAM
+                for b0 in range(0, cold_blocks, blocks_per_page):
+                    b1 = min(cold_blocks, b0 + blocks_per_page)
+                    k_sl = ttnn.slice(
+                        k_scratch,
+                        starts=(b0, 0, 0, 0),
+                        ends=(b1, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim),
+                        steps=(1, 1, 1, 1),
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    v_sl = ttnn.slice(
+                        v_scratch,
+                        starts=(b0, 0, 0, 0),
+                        ends=(b1, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim),
+                        steps=(1, 1, 1, 1),
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    # [M, n_kv, chunk_size, hd] -> [n_kv, M * chunk_size, hd]
+                    kp = ttnn.to_torch(k_sl).permute(1, 0, 2, 3).reshape(
+                        self.cfg.num_kv_heads, (b1 - b0) * chunk_size, self.cfg.head_dim
+                    )
+                    vp = ttnn.to_torch(v_sl).permute(1, 0, 2, 3).reshape(
+                        self.cfg.num_kv_heads, (b1 - b0) * chunk_size, self.cfg.head_dim
+                    )
+                    k_sl.deallocate(True)
+                    v_sl.deallocate(True)
+                    self.cold_kv_store.append_cold_page(idx, kp, vp)
+
+                # 2. Copy hot full blocks [cold_blocks : cold_blocks + hot_full_blocks) directly on-device
+                for hb in range(hot_full_blocks):
+                    src_b = cold_blocks + hb
+                    k_blk = ttnn.slice(
+                        k_scratch,
+                        starts=(src_b, 0, 0, 0),
+                        ends=(src_b + 1, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim),
+                        steps=(1, 1, 1, 1),
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    v_blk = ttnn.slice(
+                        v_scratch,
+                        starts=(src_b, 0, 0, 0),
+                        ends=(src_b + 1, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim),
+                        steps=(1, 1, 1, 1),
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    dst_pt = self._get_page_table_tt([hb])
+                    ttnn.experimental.paged_fill_cache(self.k_caches[idx], k_blk, dst_pt, batch_idx=0)
+                    ttnn.experimental.paged_fill_cache(self.v_caches[idx], v_blk, dst_pt, batch_idx=0)
+                    k_blk.deallocate(True)
+                    v_blk.deallocate(True)
+
+                # 3. Copy hot partial tail (if any) into k_tail_caches/v_tail_caches on-device
+                if hot_tail_len > 0:
+                    tail_src_b = cold_blocks + hot_full_blocks
+                    tail_pad = _round_up_tile(hot_tail_len)
+                    k_tl = ttnn.slice(
+                        k_scratch,
+                        starts=(tail_src_b, 0, 0, 0),
+                        ends=(tail_src_b + 1, self.cfg.num_kv_heads, tail_pad, self.cfg.head_dim),
+                        steps=(1, 1, 1, 1),
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    v_tl = ttnn.slice(
+                        v_scratch,
+                        starts=(tail_src_b, 0, 0, 0),
+                        ends=(tail_src_b + 1, self.cfg.num_kv_heads, tail_pad, self.cfg.head_dim),
+                        steps=(1, 1, 1, 1),
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    ttnn.fill_cache(self.k_tail_caches[idx], k_tl, 0)
+                    ttnn.fill_cache(self.v_tail_caches[idx], v_tl, 0)
+                    k_tl.deallocate(True)
+                    v_tl.deallocate(True)
+        finally:
+            k_scratch.deallocate(True)
+            v_scratch.deallocate(True)
+
+        # Final RMSNorm + LM Head
+        if return_all_logits or return_layer_outputs:
+            fn_chunks: List[torch.Tensor] = []
+            logits_chunks: List[torch.Tensor] = []
+            for c in range(num_chunks):
+                pos = c * chunk_size
+                c_len = min(chunk_size, seq_len - pos)
+                c_pad = _round_up_tile(c_len)
+                xc = ttnn.from_torch(
+                    x_host[pos : pos + c_pad, :].unsqueeze(0).unsqueeze(0).contiguous(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                xf = ttnn.rms_norm(
+                    xc,
+                    weight=self.final_norm_w,
+                    epsilon=self.cfg.rms_norm_eps,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                xc.deallocate(True)
+                if return_layer_outputs:
+                    fn_chunks.append(ttnn.to_torch(xf)[0, 0, :c_len, :].float())
+                if return_all_logits:
+                    logits_chunks.append(self._run_lm_head(xf, c_len))
+                xf.deallocate(True)
+            if return_layer_outputs:
+                traces["final_norm"] = torch.cat(fn_chunks, dim=0).unsqueeze(0)
+            if return_all_logits:
+                return torch.cat(logits_chunks, dim=0), traces
+
+        # Only run final RMSNorm + LM head on the single 32-row tile containing seq_len - 1
+        last_idx = seq_len - 1
+        tile_start = (last_idx // TILE_SIZE) * TILE_SIZE
+        offset_in_tile = last_idx - tile_start
+        x_last_pt = x_host[tile_start : tile_start + TILE_SIZE, :].unsqueeze(0).unsqueeze(0).contiguous()
+        x_last_tt = ttnn.from_torch(
+            x_last_pt,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        x_final = ttnn.rms_norm(
+            x_last_tt,
+            weight=self.final_norm_w,
+            epsilon=self.cfg.rms_norm_eps,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        x_last_tt.deallocate(True)
+        tile_logits = self._run_lm_head(x_final, offset_in_tile + 1)
+        x_final.deallocate(True)
+        return tile_logits[offset_in_tile : offset_in_tile + 1, :], traces
+
+    # ------------------------------------------------------------------
+    # Paged Blockwise Online-Softmax Decode Helpers (On-Device & Host-RAM)
+    # ------------------------------------------------------------------
+
+    def _evict_oldest_hot_page_to_host(self) -> None:
+        """Evict the oldest `page_size` tokens from e75 hot blocks into Host DDR5 RAM."""
+        assert self.cold_kv_store is not None
+        chunk_size = self._kv_block_size
+        blocks_per_page = self.kv_strategy.page_size // chunk_size
+        if len(self._hot_phys_blocks) < blocks_per_page:
+            return
+        evict_blocks = self._hot_phys_blocks[:blocks_per_page]
+        self._hot_phys_blocks = self._hot_phys_blocks[blocks_per_page:]
+
+        for idx in range(self.cfg.num_layers):
+            k_parts: List[torch.Tensor] = []
+            v_parts: List[torch.Tensor] = []
+            for b in evict_blocks:
+                k_sl = ttnn.slice(
+                    self.k_caches[idx],
+                    starts=(b, 0, 0, 0),
+                    ends=(b + 1, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim),
+                    steps=(1, 1, 1, 1),
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                v_sl = ttnn.slice(
+                    self.v_caches[idx],
+                    starts=(b, 0, 0, 0),
+                    ends=(b + 1, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim),
+                    steps=(1, 1, 1, 1),
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                k_parts.append(ttnn.to_torch(k_sl)[0])
+                v_parts.append(ttnn.to_torch(v_sl)[0])
+                k_sl.deallocate(True)
+                v_sl.deallocate(True)
+            self.cold_kv_store.append_cold_page(idx, torch.cat(k_parts, dim=1), torch.cat(v_parts, dim=1))
+
+        self._free_hot_blocks.extend(evict_blocks)
+        self._hot_start_pos += self.kv_strategy.page_size
+
+    def _compute_kv_batch_stats_on_device(
+        self,
+        q_r: ttnn.Tensor,
+        k_single: ttnn.Tensor,
+        v_single: ttnn.Tensor,
+        mask_tt: Optional[ttnn.Tensor] = None,
+    ) -> Tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
+        """Compute exact `(m, l, num)` on `e75` for `k_single, v_single` of shape `[1, n_kv, S_b, hd]`.
+
+        With `S_b <= 2,048` (`<= 64` tiles), avoids slow `dim=0` transpose-reduce on Grayskull
+        while keeping per-row L1 circular buffers well under 1 MiB.
+        Returns `(m_out, l_out, num_out)` of shapes `[1, n_q, 32, 1]`, `[1, n_q, 32, 1]`, `[1, n_q, 32, hd]`.
+        """
+        k_rep = ttnn.repeat_interleave(k_single, self.cfg.num_kv_groups, dim=1)
+        scores = ttnn.matmul(
+            q_r,
+            k_rep,
+            transpose_b=True,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            dtype=ttnn.bfloat16,
+            compute_kernel_config=self.attn_compute_cfg,
+        )
+        k_rep.deallocate(True)
+
+        s = ttnn.mul(scores, self.attn_scale, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        scores.deallocate(True)
+        if mask_tt is not None:
+            s_masked = ttnn.add(s, mask_tt, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            s.deallocate(True)
+            s = s_masked
+
+        m_blk = ttnn.max(s, dim=-1, keepdim=True)
+        s_shift = ttnn.sub(s, m_blk, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        s.deallocate(True)
+        p = ttnn.exp(s_shift, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        s_shift.deallocate(True)
+        l_blk = ttnn.sum(p, dim=-1, keepdim=True)
+
+        v_rep = ttnn.repeat_interleave(v_single, self.cfg.num_kv_groups, dim=1)
+        num_blk = ttnn.matmul(
+            p,
+            v_rep,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            dtype=ttnn.bfloat16,
+            compute_kernel_config=self.attn_compute_cfg,
+        )
+        p.deallocate(True)
+        v_rep.deallocate(True)
+        return m_blk, l_blk, num_blk
+
+    def _merge_stats_on_device(
+        self,
+        m1: ttnn.Tensor,
+        l1: ttnn.Tensor,
+        num1: ttnn.Tensor,
+        m2: ttnn.Tensor,
+        l2: ttnn.Tensor,
+        num2: ttnn.Tensor,
+    ) -> Tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
+        """Exact online-softmax merge of two on-device `(m, l, num)` states; deallocates inputs."""
+        m_new = ttnn.maximum(m1, m2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        dm1 = ttnn.sub(m1, m_new, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        dm2 = ttnn.sub(m2, m_new, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        m1.deallocate(True)
+        m2.deallocate(True)
+
+        s1 = ttnn.exp(dm1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        s2 = ttnn.exp(dm2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        dm1.deallocate(True)
+        dm2.deallocate(True)
+
+        l1s = ttnn.mul(l1, s1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        l2s = ttnn.mul(l2, s2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        l1.deallocate(True)
+        l2.deallocate(True)
+        l_new = ttnn.add(l1s, l2s, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        l1s.deallocate(True)
+        l2s.deallocate(True)
+
+        n1s = ttnn.mul(num1, s1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        n2s = ttnn.mul(num2, s2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        num1.deallocate(True)
+        num2.deallocate(True)
+        s1.deallocate(True)
+        s2.deallocate(True)
+        num_new = ttnn.add(n1s, n2s, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        n1s.deallocate(True)
+        n2s.deallocate(True)
+        return m_new, l_new, num_new
+
+    @staticmethod
+    def _contiguous_block_ranges(block_ids: Sequence[int]) -> List[Tuple[int, int]]:
+        """Collapse ordered block IDs into maximal contiguous half-open ranges `[start, end)`."""
+        if not block_ids:
+            return []
+        ranges: List[Tuple[int, int]] = []
+        s = block_ids[0]
+        prev = s
+        for b in block_ids[1:]:
+            if b == prev + 1:
+                prev = b
+            else:
+                ranges.append((s, prev + 1))
+                s = prev = b
+        ranges.append((s, prev + 1))
+        return ranges
+
+    def _paged_decode_attention_single_user(
+        self,
+        idx: int,
+        q_r: ttnn.Tensor,
+        user_id: int,
+        full_block_ids: Sequence[int],
+        tail_len: int,
+        left_pad: int = 0,
+    ) -> ttnn.Tensor:
+        """Exact blockwise online-softmax decode attention for one user (`q_r: [1, n_q, 32, hd]`).
+
+        Combines:
+          1. On-device full blocks in macro-batches of `DECODE_BLOCK_BATCH = 8` (`2,048` tokens).
+          2. On-device active tail block (`0..tail_len-1`).
+          3. Cold Host-RAM pages (when `host_ram` mode has `cold_len > 0`), via either
+             `host_avx512` (exact FP32 LSE merge on host) or `pcie_stream` (streamed onto e75).
+        """
+        chunk_size = self._kv_block_size
+        m_acc: Optional[ttnn.Tensor] = None
+        l_acc: Optional[ttnn.Tensor] = None
+        num_acc: Optional[ttnn.Tensor] = None
+
+        # 1. Process on-device full blocks in contiguous macro-batches (<= 8 blocks = 2048 tokens)
+        # Note: if left_pad > 0 (mixed-length batched decode), skip/mask left-padded blocks cleanly.
+        logical_pos = 0
+        for r_start, r_end in self._contiguous_block_ranges(full_block_ids):
+            b0 = r_start
+            while b0 < r_end:
+                # If left_pad straddles a block, process that single block with an exact mask
+                if left_pad > logical_pos and left_pad < logical_pos + chunk_size:
+                    b1 = b0 + 1
+                    blk_lp = left_pad - logical_pos
+                    mask_blk = self._get_decode_mask(chunk_size, [chunk_size], left_pads=[blk_lp])
+                elif left_pad >= logical_pos + chunk_size:
+                    # Entire block is left-padded; skip it!
+                    b0 += 1
+                    logical_pos += chunk_size
+                    continue
+                else:
+                    b1 = min(r_end, b0 + DECODE_BLOCK_BATCH)
+                    mask_blk = None
+
+                if b1 - b0 == 1:
+                    k_b, owns_kb = _safe_slice(
+                        self.k_caches[idx],
+                        (b0, 0, 0, 0),
+                        (b1, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim),
+                    )
+                    v_b, owns_vb = _safe_slice(
+                        self.v_caches[idx],
+                        (b0, 0, 0, 0),
+                        (b1, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim),
+                    )
+                else:
+                    ks = [
+                        ttnn.slice(
+                            self.k_caches[idx],
+                            starts=(bi, 0, 0, 0),
+                            ends=(bi + 1, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim),
+                            steps=(1, 1, 1, 1),
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        for bi in range(b0, b1)
+                    ]
+                    k_b = ttnn.concat(ks, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    for t_s in ks:
+                        t_s.deallocate(True)
+                    vs = [
+                        ttnn.slice(
+                            self.v_caches[idx],
+                            starts=(bi, 0, 0, 0),
+                            ends=(bi + 1, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim),
+                            steps=(1, 1, 1, 1),
+                            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                        )
+                        for bi in range(b0, b1)
+                    ]
+                    v_b = ttnn.concat(vs, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    for t_s in vs:
+                        t_s.deallocate(True)
+                    owns_kb = owns_vb = True
+                m_b, l_b, num_b = self._compute_kv_batch_stats_on_device(q_r, k_b, v_b, mask_tt=mask_blk)
+                if owns_kb:
+                    k_b.deallocate(True)
+                if owns_vb:
+                    v_b.deallocate(True)
+
+                if m_acc is None:
+                    m_acc, l_acc, num_acc = m_b, l_b, num_b
+                else:
+                    assert l_acc is not None and num_acc is not None
+                    m_acc, l_acc, num_acc = self._merge_stats_on_device(m_acc, l_acc, num_acc, m_b, l_b, num_b)
+
+                logical_pos += (b1 - b0) * chunk_size
+                b0 = b1
+
+        # 2. Process active tail block [0..tail_len-1]
+        if tail_len > 0:
+            tail_pad = _round_up_tile(tail_len)
+            tail_lp = max(0, left_pad - logical_pos)
+            tail_mask = self._get_decode_mask(
+                tail_pad, [tail_len], left_pads=[tail_lp] if tail_lp > 0 else None
+            )
+            k_tl, owns_ktl = _safe_slice(
+                self.k_tail_caches[idx],
+                (user_id, 0, 0, 0),
+                (user_id + 1, self.cfg.num_kv_heads, tail_pad, self.cfg.head_dim),
+            )
+            v_tl, owns_vtl = _safe_slice(
+                self.v_tail_caches[idx],
+                (user_id, 0, 0, 0),
+                (user_id + 1, self.cfg.num_kv_heads, tail_pad, self.cfg.head_dim),
+            )
+            m_t, l_t, num_t = self._compute_kv_batch_stats_on_device(q_r, k_tl, v_tl, mask_tt=tail_mask)
+            if owns_ktl:
+                k_tl.deallocate(True)
+            if owns_vtl:
+                v_tl.deallocate(True)
+
+            if m_acc is None:
+                m_acc, l_acc, num_acc = m_t, l_t, num_t
+            else:
+                assert l_acc is not None and num_acc is not None
+                m_acc, l_acc, num_acc = self._merge_stats_on_device(m_acc, l_acc, num_acc, m_t, l_t, num_t)
+
+        assert m_acc is not None and l_acc is not None and num_acc is not None
+
+        # 3. Combine with Cold Host-RAM pages if active
+        has_cold = (
+            self.cold_kv_store is not None
+            and user_id == 0
+            and self.cold_kv_store.num_cold_tokens(idx) > 0
+        )
+        if not has_cold:
+            inv_l = ttnn.reciprocal(l_acc, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            attn = ttnn.mul(num_acc, inv_l, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            inv_l.deallocate(True)
+            m_acc.deallocate(True)
+            l_acc.deallocate(True)
+            num_acc.deallocate(True)
+            return attn
+
+        assert self.cold_kv_store is not None
+        if self.kv_strategy.cold_attn_backend == "host_avx512":
+            # Pull ONLY row 0 of Q and hot stats (~16 KiB total PCIe vs 112 MiB/layer streaming!)
+            q_row0 = ttnn.to_torch(q_r)[0, :, 0:1, :].contiguous()  # [n_q, 1, hd]
+            m_hot = ttnn.to_torch(m_acc)[0, :, 0:1, 0:1].float()
+            l_hot = ttnn.to_torch(l_acc)[0, :, 0:1, 0:1].float()
+            num_hot = ttnn.to_torch(num_acc)[0, :, 0:1, :].float()
+            m_acc.deallocate(True)
+            l_acc.deallocate(True)
+            num_acc.deallocate(True)
+
+            safe_l_hot = torch.where(l_hot > 0.0, l_hot, torch.ones_like(l_hot))
+            o_hot = num_hot / safe_l_hot
+
+            o_cold, m_cold, l_cold = self.cold_kv_store.attend_host_avx512(
+                idx, q_row0, scale=self.attn_scale
+            )
+            o_merged, _, _ = merge_online_softmax(o_cold, m_cold, l_cold, o_hot, m_hot, l_hot)
+
+            out_buf = torch.zeros(
+                (1, self.cfg.num_attention_heads, TILE_SIZE, self.cfg.head_dim), dtype=torch.bfloat16
+            )
+            out_buf[0, :, 0:1, :] = o_merged.to(torch.bfloat16)
+            return ttnn.from_torch(
+                out_buf,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+        # Path 1: `pcie_stream` — stream cold pages from Host RAM onto e75 and merge on-device
+        page_buf_k: List[torch.Tensor] = []
+        page_buf_v: List[torch.Tensor] = []
+        stream_batch = max(1, (DECODE_BLOCK_BATCH * chunk_size) // self.kv_strategy.page_size)
+
+        def _flush_stream_batch() -> None:
+            nonlocal m_acc, l_acc, num_acc
+            if not page_buf_k:
+                return
+            kb_pt = torch.cat(page_buf_k, dim=1).unsqueeze(0).contiguous()  # [1, n_kv, M_p*P, hd]
+            vb_pt = torch.cat(page_buf_v, dim=1).unsqueeze(0).contiguous()
+            page_buf_k.clear()
+            page_buf_v.clear()
+            kb_tt = ttnn.from_torch(
+                kb_pt,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            vb_tt = ttnn.from_torch(
+                vb_pt,
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            mc, lc, numc = self._compute_kv_batch_stats_on_device(q_r, kb_tt, vb_tt, mask_tt=None)
+            kb_tt.deallocate(True)
+            vb_tt.deallocate(True)
+            assert m_acc is not None and l_acc is not None and num_acc is not None
+            m_acc, l_acc, num_acc = self._merge_stats_on_device(m_acc, l_acc, num_acc, mc, lc, numc)
+
+        for kp, vp in self.cold_kv_store.iter_cold_pages(idx):
+            page_buf_k.append(kp)
+            page_buf_v.append(vp)
+            if len(page_buf_k) >= stream_batch:
+                _flush_stream_batch()
+        _flush_stream_batch()
+
+        inv_l = ttnn.reciprocal(l_acc, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        attn = ttnn.mul(num_acc, inv_l, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        inv_l.deallocate(True)
+        m_acc.deallocate(True)
+        l_acc.deallocate(True)
+        num_acc.deallocate(True)
+        return attn
+
+    @torch.no_grad()
+    def _decode_step_paged(
+        self,
+        token_ids: Sequence[int],
+        cur_pos: int,
+        *,
+        valid_lens: Optional[Sequence[int]] = None,
+        left_pads: Optional[Sequence[int]] = None,
+        return_layer_outputs: bool = False,
+    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """Paged & Host-RAM tiered decode step supporting B=1 (4K..40K) and B=2..16 (1K..4K)."""
+        batch_size = len(token_ids)
+        chunk_size = self._kv_block_size
+
+        # In host_ram mode, evict oldest hot page if hot window is full before writing cur_pos
+        if self.kv_strategy.active_mode == "host_ram":
+            hot_rel = cur_pos - self._hot_start_pos
+            while hot_rel >= self.kv_strategy.hot_window_tokens:
+                self._evict_oldest_hot_page_to_host()
+                hot_rel = cur_pos - self._hot_start_pos
+            tail_pos = hot_rel % chunk_size
+            tail_len = tail_pos + 1
+            flush_tail_now = tail_pos == (chunk_size - 1)
+            new_hot_blk: Optional[int] = None
+            if flush_tail_now:
+                if not self._free_hot_blocks:
+                    self._evict_oldest_hot_page_to_host()
+                new_hot_blk = self._free_hot_blocks.pop(0)
+        else:
+            num_full = cur_pos // chunk_size
+            tail_pos = cur_pos % chunk_size
+            tail_len = tail_pos + 1
+            flush_tail_now = tail_pos == (chunk_size - 1)
+            new_hot_blk = None
+
+        emb = torch.zeros((1, 1, TILE_SIZE, self.cfg.hidden_size), dtype=torch.bfloat16)
+        idx_t = torch.tensor(list(token_ids), dtype=torch.long)
+        emb[0, 0, :batch_size, :] = self.embed_tokens_host[idx_t]
+
+        traces: Dict[str, torch.Tensor] = {}
+        if return_layer_outputs:
+            traces["embed"] = emb[0, 0, :batch_size, :].float().unsqueeze(1)
+
+        x = ttnn.from_torch(
+            emb,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+        for idx, lw in enumerate(self.layers):
+            q_r, k_r, v = self._run_qkv_qk_rope(x, lw, self.cos_tt, self.sin_tt, decode_pos=cur_pos)
+
+            # Update active tail buffer in-place at tail_pos
+            ttnn.update_cache(self.k_tail_caches[idx], k_r, tail_pos)
+            k_r.deallocate(True)
+            ttnn.update_cache(self.v_tail_caches[idx], v, tail_pos)
+            v.deallocate(True)
+
+            if batch_size == 1:
+                if self.kv_strategy.active_mode == "host_ram":
+                    full_blks = list(self._hot_phys_blocks)
+                else:
+                    full_blks = list(range(num_full))
+                lp0 = int(left_pads[0]) if left_pads is not None else 0
+                attn = self._paged_decode_attention_single_user(
+                    idx, q_r, user_id=0, full_block_ids=full_blks, tail_len=tail_len, left_pad=lp0
+                )
+                q_r.deallocate(True)
+            else:
+                # Multi-user paged decode (B=2..16, e.g., B=4 ctx=4K, B=8 ctx=2K, B=16 ctx=1K)
+                q_host = ttnn.to_torch(q_r)  # [1, n_q, 32, hd]
+                q_r.deallocate(True)
+                attn_host = torch.zeros_like(q_host)
+                for u in range(batch_size):
+                    q_u_pt = torch.zeros_like(q_host)
+                    q_u_pt[0, :, 0:1, :] = q_host[0, :, u : u + 1, :]
+                    q_u_tt = ttnn.from_torch(
+                        q_u_pt,
+                        dtype=ttnn.bfloat16,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=self.device,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
+                    u_base = u * self._blocks_per_user
+                    u_full_blks = [u_base + b for b in range(num_full)]
+                    lp_u = int(left_pads[u]) if left_pads is not None else 0
+                    attn_u = self._paged_decode_attention_single_user(
+                        idx, q_u_tt, user_id=u, full_block_ids=u_full_blks, tail_len=tail_len, left_pad=lp_u
+                    )
+                    q_u_tt.deallocate(True)
+                    attn_host[0, :, u : u + 1, :] = ttnn.to_torch(attn_u)[0, :, 0:1, :]
+                    attn_u.deallocate(True)
+                attn = ttnn.from_torch(
+                    attn_host,
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.device,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+
+            # Flush completed 256-token tail block into paged block pool on-device
+            if flush_tail_now:
+                for u in range(batch_size):
+                    dst_blk = (
+                        new_hot_blk
+                        if self.kv_strategy.active_mode == "host_ram"
+                        else (u * self._blocks_per_user + num_full)
+                    )
+                    assert dst_blk is not None
+                    dst_pt = self._get_page_table_tt([dst_blk])
+                    k_tl_full, owns_kf = _safe_slice(
+                        self.k_tail_caches[idx],
+                        (u, 0, 0, 0),
+                        (u + 1, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim),
+                    )
+                    v_tl_full, owns_vf = _safe_slice(
+                        self.v_tail_caches[idx],
+                        (u, 0, 0, 0),
+                        (u + 1, self.cfg.num_kv_heads, chunk_size, self.cfg.head_dim),
+                    )
+                    ttnn.experimental.paged_fill_cache(self.k_caches[idx], k_tl_full, dst_pt, batch_idx=0)
+                    ttnn.experimental.paged_fill_cache(self.v_caches[idx], v_tl_full, dst_pt, batch_idx=0)
+                    if owns_kf:
+                        k_tl_full.deallocate(True)
+                    if owns_vf:
+                        v_tl_full.deallocate(True)
+
+            x = self._run_attn_out_and_mlp(x, attn, lw)
+            if return_layer_outputs:
+                traces[f"layer_{idx}"] = ttnn.to_torch(x)[0, 0, :batch_size, :].float().unsqueeze(1)
+
+        if flush_tail_now and self.kv_strategy.active_mode == "host_ram" and new_hot_blk is not None:
+            self._hot_phys_blocks.append(new_hot_blk)
+        for u in range(batch_size):
+            self._user_seq_lens[u] = cur_pos + 1
+
+        x_final = ttnn.rms_norm(
+            x,
+            weight=self.final_norm_w,
+            epsilon=self.cfg.rms_norm_eps,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        x.deallocate(True)
+        if return_layer_outputs:
+            traces["final_norm"] = ttnn.to_torch(x_final)[0, 0, :batch_size, :].float().unsqueeze(1)
+        logits = self._run_lm_head(x_final, batch_size)
+        x_final.deallocate(True)
+        return logits, traces
 
     @torch.no_grad()
     def decode_step(
@@ -795,6 +2031,15 @@ class Qwen3E75Engine:
             )
         if cur_pos >= self.max_seq_len:
             raise ValueError(f"cur_pos={cur_pos} reached max_seq_len={self.max_seq_len}")
+
+        if self._use_paged_kv:
+            return self._decode_step_paged(
+                token_ids,
+                cur_pos,
+                valid_lens=valid_lens,
+                left_pads=left_pads,
+                return_layer_outputs=return_layer_outputs,
+            )
 
         kv_len = cur_pos + 1
         kv_pad = _round_up_tile(kv_len)
@@ -872,25 +2117,22 @@ class Qwen3E75Engine:
             ttnn.update_cache(self.v_caches[idx], v, cur_pos)
             v.deallocate(True)
 
-            k_slice = ttnn.slice(
+            k_slice, owns_ks = _safe_slice(
                 self.k_caches[idx],
-                starts=(0, 0, 0, 0),
-                ends=(self.max_batch_size, self.cfg.num_kv_heads, kv_pad, self.cfg.head_dim),
-                steps=(1, 1, 1, 1),
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                (0, 0, 0, 0),
+                (self.max_batch_size, self.cfg.num_kv_heads, kv_pad, self.cfg.head_dim),
             )
-            v_slice = ttnn.slice(
+            v_slice, owns_vs = _safe_slice(
                 self.v_caches[idx],
-                starts=(0, 0, 0, 0),
-                ends=(self.max_batch_size, self.cfg.num_kv_heads, kv_pad, self.cfg.head_dim),
-                steps=(1, 1, 1, 1),
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                (0, 0, 0, 0),
+                (self.max_batch_size, self.cfg.num_kv_heads, kv_pad, self.cfg.head_dim),
             )
 
             if use_b1_path:
                 # Single-user path: repeat KV heads to match Q heads and use standard batched matmul
                 k_rep = ttnn.repeat_interleave(k_slice, self.cfg.num_kv_groups, dim=1)
-                k_slice.deallocate(True)
+                if owns_ks:
+                    k_slice.deallocate(True)
                 scores = ttnn.matmul(
                     q_r,
                     k_rep,
@@ -907,7 +2149,8 @@ class Qwen3E75Engine:
                 )
 
                 v_rep = ttnn.repeat_interleave(v_slice, self.cfg.num_kv_groups, dim=1)
-                v_slice.deallocate(True)
+                if owns_vs:
+                    v_slice.deallocate(True)
                 attn = ttnn.matmul(
                     probs,
                     v_rep,
@@ -920,7 +2163,8 @@ class Qwen3E75Engine:
             else:
                 # Batched B=1..32 GQA decode via native Grayskull group_attn_matmul
                 k_t = ttnn.transpose(k_slice, -2, -1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                k_slice.deallocate(True)
+                if owns_ks:
+                    k_slice.deallocate(True)
 
                 scores = ttnn.experimental.group_attn_matmul(
                     q_r,
@@ -944,7 +2188,8 @@ class Qwen3E75Engine:
                     dtype=ttnn.bfloat16,
                 )
                 probs.deallocate(True)
-                v_slice.deallocate(True)
+                if owns_vs:
+                    v_slice.deallocate(True)
 
             attn_cat = ttnn.experimental.nlp_concat_heads(
                 attn, memory_config=ttnn.DRAM_MEMORY_CONFIG
@@ -1027,6 +2272,13 @@ class Qwen3E75Engine:
         stop_token_ids: Optional[set[int]] = None,
     ) -> GenerationResult:
         """Single-prompt generation (prefill + decode loop)."""
+        if len(prompt_ids) == 0:
+            raise ValueError("prompt_ids must be non-empty")
+        if len(prompt_ids) >= self.max_seq_len:
+            raise ValueError(
+                f"Prompt length {len(prompt_ids)} must be strictly less than engine max_seq_len={self.max_seq_len} "
+                f"(no room left to decode; reduce prompt or increase max_seq_len)"
+            )
         stop_ids = self.tokenizer.stop_token_ids if stop_token_ids is None else stop_token_ids
         gen_rng = torch.Generator()
         if seed is not None:
@@ -1194,7 +2446,12 @@ if __name__ == "__main__":
     parser.add_argument("--model", default="qwen3:0.6b")
     parser.add_argument("--profile", default="bfp8", choices=["bfp8", "bfp8_hifi4", "bfp4_mlp"])
     parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--max-seq-len", type=int, default=512)
+    parser.add_argument("--max-seq-len", type=int, default=8192)
+    parser.add_argument("--kv-offload", default="auto", choices=["auto", "on_device", "host_ram"])
+    parser.add_argument("--cold-backend", default="host_avx512", choices=["host_avx512", "pcie_stream"])
+    parser.add_argument("--hot-window", type=int, default=4096)
+    parser.add_argument("--chunk-size", type=int, default=256)
+    parser.add_argument("--page-size", type=int, default=512)
     parser.add_argument("--prompt", default="What is 2 + 2? Answer in one word.")
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument("--no-think", action="store_true")
@@ -1207,6 +2464,11 @@ if __name__ == "__main__":
         weight_profile=args.profile,
         max_batch_size=args.batch_size,
         max_seq_len=args.max_seq_len,
+        kv_offload=args.kv_offload,
+        cold_attn_backend=args.cold_backend,
+        prefill_chunk_size=args.chunk_size,
+        hot_window_tokens=args.hot_window,
+        cold_page_size=args.page_size,
         cache_dir=args.cache_dir,
     ) as engine:
         print("DRAM report:", json.dumps(engine.dram_report(), indent=2))
